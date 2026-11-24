@@ -29,9 +29,8 @@ import io
 import os
 import re
 import urllib.error
-import urllib.request
 
-from structman.lib import mmcifParser
+from structman.lib import mmcifParser, structure_cache
 
 RCSB_ASSEMBLY_URL = 'https://files.rcsb.org/download/{pdb_id}-assembly{nr}.cif.gz'
 DOWNLOAD_TIMEOUT = 60
@@ -76,10 +75,6 @@ def _log(config, text: str, level: int = 2) -> None:
             print(text)
 
 
-def _urlopen(url: str):
-    return urllib.request.urlopen(urllib.request.Request(url), timeout = DOWNLOAD_TIMEOUT)
-
-
 def _wait_for_connection(config, url: str) -> None:
     from structman.lib.sdsc import sdsc_utils
     sdsc_utils.connection_sleep_cycle(getattr(config, 'verbosity', 0), url)
@@ -119,24 +114,33 @@ def obsolete_successor(pdb_path: str | None, pdb_id: str) -> str | None:
 
 
 def download_assembly(pdb_id: str, assembly_nr: int, config) -> str | None:
-    """The text of an assembly file from the RCSB; None if it does not exist there."""
+    """The text of an assembly file from the RCSB; None if it does not exist there. Downloads are
+    kept in the structure cache, which is read first."""
+    cached = structure_cache.assembly_path(config, pdb_id, assembly_nr)
+    if cached is not None and os.path.isfile(cached):
+        try:
+            with mmcifParser.open_cif_text(cached) as f:
+                return f.read()
+        except OSError as e:
+            _log(config, f'Could not read the cached assembly {cached}: {e}', level = 1)
+
     url = RCSB_ASSEMBLY_URL.format(pdb_id = pdb_id.upper(), nr = assembly_nr)
     _wait_for_connection(config, url)
     _log(config, f'Assembly {pdb_id}-{assembly_nr} is not in the local PDB, downloading {url}')
     try:
-        with _urlopen(url) as response:
-            blob = response.read()
-    except urllib.error.HTTPError as e:
-        if e.code != 404:
-            _log(config, f'Download of {url} failed: {e}', level = 1)
-        return None
+        blob = structure_cache.download(url)
     except (urllib.error.URLError, OSError) as e:
         _log(config, f'Download of {url} failed: {e}', level = 1)
         return None
+    if blob is None:
+        return None
     try:
-        return gzip.decompress(blob).decode('utf-8', errors = 'replace')
+        text = gzip.decompress(blob).decode('utf-8', errors = 'replace')
     except OSError:
-        return blob.decode('utf-8', errors = 'replace')
+        text = blob.decode('utf-8', errors = 'replace')
+        blob = gzip.compress(blob, compresslevel = 6)
+    structure_cache.store(cached, blob, config)
+    return text
 
 
 class AssemblyReader:

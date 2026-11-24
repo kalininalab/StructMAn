@@ -2,7 +2,8 @@
 from structman.base_utils.base_utils import Slotted_obj
 from structman.lib.sdsc.sdsc_utils import classify, doomsday_protocol
 from structman.lib.rin import (
-    Interaction_profile, Centrality_scores, Inflow_values, simple_class_codes_from_columns
+    Interaction_profile, Centrality_scores, Inflow_values, simple_class_codes_from_columns,
+    PROFILE_ENCODED_LENGTH,
 )
 from structman.lib.sdsc.consts.residues import THREE_TO_ONE
 
@@ -88,9 +89,10 @@ class Residue(Slotted_obj):
         'inter_chain_ppi_degree', 'inter_chain_hom_degree'
     ]
 
+    # The interaction profile, centralities and flow values of the RIN documents (rin.py).
     values_per_slot = [
         1, 1, 1, 1,
-        132, 12, 8,
+        PROFILE_ENCODED_LENGTH, len(Centrality_scores.feature_names), len(Inflow_values.feature_names),
         1, 1, 1,
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 
         1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
@@ -210,10 +212,8 @@ class Residue(Slotted_obj):
                     else:
                         raise IndexError(f'{slot_index=} {self.data_slots[slot_index]=} {entry=} {err=}')
             elif isinstance(entry, np.ndarray):
-                # An already-encoded row for one of the object slots below.
-                # Interaction_profile.to_list walks a four level object tree to
-                # rebuild the same 132 floats, and the aggregation path already has
-                # them as a matrix row, so it hands that over instead.
+                # An already-encoded row for one of the object slots below: the
+                # interaction profile always arrives this way.
                 float_data += entry.tolist()
             elif isinstance(entry, Interaction_profile):
                 float_data += entry.to_list()
@@ -293,7 +293,7 @@ def simple_class_codes_for_matrix(
     The simple class is not one of the data_slots, so it never reaches Residue_Data;
     every reader recomputes it from two parts of the encoded row. Storing it beside
     the matrix lets the alignment output read one byte per residue instead of the
-    whole 195 float32 row.
+    whole encoded row (ENCODED_ROW_LEN float32).
 
     Lives here rather than in rin because it is the encoded row layout - PROFILE_SPAN
     and SC_RSA_COLUMN - that it needs, and rin cannot import this module back.

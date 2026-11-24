@@ -8,39 +8,36 @@ Apart from the short overview, you can find a more detailed explanation of the t
 
 ## Installation
 
-StructMAn needs to be deployed in a a conda environment, therefore a installation of conda (or miniconda or mamba) is a dependency.
->[!TIP]
->For example, miniconda can be installed following this [website](https://docs.anaconda.com/miniconda/miniconda-install/)
+Requirements: Linux (x86_64 or aarch64), bash, curl or wget, tar and gzip. The installer uses conda if it finds it,
+otherwise it offers to install [Miniforge](https://github.com/conda-forge/miniforge). It sets up a conda environment with
+StructMAn and its tools (MMseqs2, foldseek with LoLalign, smssp, optionally MODELLER), writes the config, creates the
+database (a local SQLite file, or one on a MySQL server) and downloads the search data from the StructMAn data release
+on Zenodo. Structures are downloaded at runtime, so no local PDB or AlphaFold DB is needed.
 
-* Download structman repo
+* Download StructMAn and run the installer inside the downloaded folder:
   ```
   git clone https://github.com/kalininalab/StructMAn.git
-  ```
-* Navigate into repo folder
-  Cloning the repo will create a folder named `StructMAn` that contains the installation script `install.sh`
-  ```
   cd StructMAn
-  ```
-
-* Install structman (installation script inside the cloned repo)
-
-
->[!WARNING]
->**You need to be in conda base environment to call the install.sh script.**
-  
-  ```
   ./install.sh [optional flags listed below]
   ```
-  * `-e 'environment name'` Name of the conda environment StructMAn should installed into. Default: 'structman'
-  * `-d 'database account name'` Account name to access our MySQL database services. Should always provided together with a password (`-p 'database password'`) and MySQL database server connection (`-c 'database_server'`). **If no database server available, use the local sqlite3 version (`-f`)**
-  * `-p 'database password'` Password (corresponded to the account name) to access the MySQL database services.
-  * `-c 'database_server'` MySQL database server connection.
-  * `-m 'Modeller license key'` Modeller license key phrase. **Only required when StructMAn is used for automated Modelling.** If not given, modeller will not be installed and the modelling functionalities of StructMAn will not be usable. If a wrong key is given, modeller will be installed, but it will fail on usage. (Granted for academic use only by [salilab](https://salilab.org/modeller/))
-  * `-s 'storage folder'` Path to a folder, where structman may write files and store some necessary data. On installation a mmseqs2 indices table with around 1.5Gb will be stored there. On runtime, temporary files will be written there. Default: /share/structman/ in the corresponding environment folder
-  * `-f 'local database folder'` Path to a folder, where structman stores a sqlite3 database. Not necessary when a database connection via `-c`, `-d`, and `-p` were given. The size of the database depends on the size of processed inputs and can reach several hundred Gb. Default: the storage folder given with `-s`
-  * `-v` Adding verbose Output. **When having issues with StructMAn installation** please provide verbose Output. It is quite large, so best redirect it with `&> structman_installer_error.txt`
+  * `-e NAME|PATH` conda environment name, or a path for a prefix environment. Default: `structman`
+  * `-s DIR` Storage folder for the search DBs, the structure cache, temporary files and the local database. Default: `<environment>/share/structman`
+  * `-f DIR` Folder of the local SQLite database. Default: the storage folder
+  * `-m KEY` MODELLER licence key. **Only required when StructMAn is used for automated modelling.** Without it MODELLER is not installed. (Granted for academic use only by [salilab](https://salilab.org/modeller/))
+  * `-c HOST`, `-d USER`, `-p PASSWORD` A MySQL server, its account and password, instead of the local SQLite database
+  * `-F` Also download the foldseek DB of the PDB, for the hit expansion (~1.7 GB, 2.5 GB on disk)
+  * `-A` Also download the AlphaFold DB search database, for homologous AlphaFold models (~250 MB)
+  * `-I` Also build the MMseqs2 indexes: faster searches, 1.75 GB more disk for the PDB
+  * `-N` No data download; the search data is then installed at the first run
+  * `-u URL|DIR` Data release to download from. Default: the Zenodo record of the package
+  * `-t FILE` Config template. Default: the one next to the installer
+  * `-b DIR` Where to install Miniforge if no conda is found. Default: `~/miniforge3`
+  * `-y` Do not ask before installing Miniforge
+  * `-v` Show the output of every step. **When having issues with the installation**, please provide this output.
+  * `-h` Show all options
 
- The installation script will generate a structman config file that will be used automatically. This file can be copied/modified for further usage (for example using specific database instances).
+ The installation script generates a StructMAn config file that is used automatically. This file can be copied and
+ modified for further usage (for example to use specific database instances).
 
  * Switch into the corresponding environment
    ```
@@ -50,3 +47,25 @@ StructMAn needs to be deployed in a a conda environment, therefore a installatio
    ```
    structman -i my_example.fasta
    ```
+
+## Release legacy-oct12-v1 (joined release with StructGuy and StructGuy_evaluation)
+StructMAn 3.0.0 (tags `3.0.0` and `legacy-oct12-v1`) is the StructMAn part of the joined release `legacy-oct12-v1`,
+which reproduces the [StructGuy](https://github.com/kalininalab/structguy) model with the code state of 12 October 2026.
+The same tag marks the matching state in the three repositories:
+
+| Repository | Tag | Content |
+|---|---|---|
+| [StructMAn](https://github.com/kalininalab/StructMAn) | `legacy-oct12-v1` | StructMAn 3.0.0 (this repository) |
+| [structguy](https://github.com/kalininalab/structguy) | `legacy-oct12-v1` | StructGuy 1.0.2, Oct 12 code state with compatibility fixes |
+| [StructGuy_evaluation](https://github.com/kalininalab/StructGuy_evaluation) | `legacy-oct12-v1` | Configurations, scripts and results of the legacy benchmarks |
+
+To install this state, check out the tag before running the installer:
+```
+git clone https://github.com/kalininalab/StructMAn.git
+cd StructMAn
+git checkout legacy-oct12-v1
+./install.sh
+```
+Then install StructGuy at its `legacy-oct12-v1` tag into the same environment, following the
+[StructGuy README](https://github.com/kalininalab/structguy/tree/legacy-oct12-v1). See [changelog.txt](changelog.txt) for
+the changes of this version and the known issues of this release.

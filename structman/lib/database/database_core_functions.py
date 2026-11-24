@@ -1,3 +1,5 @@
+import contextlib
+import os
 import time
 import sys
 import traceback
@@ -8,7 +10,7 @@ import numpy as np
 from numba import njit, int64
 from numba.typed import List
 
-from filelock import FileLock
+from filelock import FileLock, Timeout
 
 #from structman.base_utils.config_class import Config
 from structman.base_utils.base_utils import add_to_times, aggregate_times
@@ -413,14 +415,19 @@ def size_estimation(values: list[any], buffer_factor: float = 1.5, exact = False
 
 
 def update(config, table, columns, values, mapping_db = False, locked=False, db_lock=None, buffer_factor = 4.0):
+    """Write the values (rows of the columns) into rows that exist, keyed by columns[0].
+
+    MySQL writes through INSERT IGNORE ... ON DUPLICATE KEY UPDATE, so a key without a row gets
+    one there. SQLite runs a plain UPDATE per row, all in one transaction: its upsert would check
+    the NOT NULL columns the call leaves out, and fail, even for rows that exist. Every caller
+    updates rows it inserted before.
+    """
     if config.db_address != '-':
         wildcard_symbol = '%s'
         insert_statement = 'INSERT IGNORE'
         conflict_statement = 'ON DUPLICATE KEY UPDATE'
     else:
         wildcard_symbol = '?'
-        insert_statement = 'INSERT OR IGNORE'
-        conflict_statement = 'ON CONFLICT DO UPDATE SET'
 
     # Updating with an insert statement (see: https://stackoverflow.com/questions/20255138/sql-update-multiple-records-in-one-query)
     params = []
@@ -536,49 +543,26 @@ def update(config, table, columns, values, mapping_db = False, locked=False, db_
                         raise NameError(f'Invalid Update {mapping_db=} {size_of_values=} {exact_size_of_values=} {exact_size_of_params=} {max_package_size=} {len(parts)=}:\n{statement[:300]} ... {conflict_statement} {update_str}\nParam size:{len(params)}\n{e}\n{f}\n{g}')
                     time.sleep(0.1 * (2 ** try_count))
     else:
+        statement = f"UPDATE {table} SET {column_str} WHERE {where_str}"
+        params = [(*value_tuple[1:], value_tuple[0]) for value_tuple in values]
+
+        def run_sqlite_update():
+            db, cursor = config.getDB(mapping_db = mapping_db)
+            try:
+                cursor.executemany(statement, params)
+                db.commit()
+            except:
+                [e, f, g] = sys.exc_info()
+                g = traceback.format_exc()
+                raise NameError(f'Invalid Update: {statement[:500]}\nRows: {len(params)}\n{params[:5]}\n{e}\n{f}\n{g}')
+            finally:
+                db.close()
+
         if locked:
             with FileLock(db_lock_file):
-                db, cursor = config.getDB(mapping_db = mapping_db)
-                sql = "PRAGMA synchronous = OFF;"
-                cursor.execute(sql)
-                db.commit()
-                sql = "PRAGMA journal_mode = MEMORY;"
-                cursor.execute(sql)
-                db.commit()
-                for value_tuple in values:
-                    params = list(value_tuple[1:])
-                    params.append(value_tuple[0])
-                    statement = f"UPDATE OR IGNORE {table} SET {column_str} WHERE {where_str}"
-                    
-                    try:
-                        cursor.execute(statement, params)
-                        db.commit()
-                    except:
-                        [e, f, g] = sys.exc_info()
-                        g = traceback.format_exc()
-                        raise NameError('Invalid Update: %s\nParam size:%s\n%s\n%s\n%s\n%s' % (statement[:500], str(len(params)), str(params[:500]), e, f, g))
-                db.close()
+                run_sqlite_update()
         else:
-            db, cursor = config.getDB(mapping_db = mapping_db)
-            sql = "PRAGMA synchronous = OFF;"
-            cursor.execute(sql)
-            db.commit()
-            sql = "PRAGMA journal_mode = MEMORY;"
-            cursor.execute(sql)
-            db.commit()
-            for value_tuple in values:
-                params = list(value_tuple[1:])
-                params.append(value_tuple[0])
-                statement = f"UPDATE OR IGNORE {table} SET {column_str} WHERE {where_str}"
-                
-                try:
-                    cursor.execute(statement, params)
-                    db.commit()
-                except:
-                    [e, f, g] = sys.exc_info()
-                    g = traceback.format_exc()
-                    raise NameError('Invalid Update: %s\nParam size:%s\n%s\n%s\n%s\n%s' % (statement[:500], str(len(params)), str(params[:500]), e, f, g))
-            db.close()
+            run_sqlite_update()
 
 
 def calc_density(sorted_unique_ints: list[int]) -> float:
@@ -854,6 +838,38 @@ def select_chunk_length(config: any, chunked_values: list[any], n_other_params: 
     return cap
 
 
+@contextlib.contextmanager
+def slot_lock(lock_file: str, n_slots: int = 1):
+    """At most n_slots holders at a time, across processes.
+
+    One slot is the plain FileLock on lock_file, as a locked select always had. With more, the
+    slots are the files <lock_file stem>_<i><suffix>: a free one is taken without waiting,
+    starting at a random slot, and when all are held the caller waits on a random one. Every
+    select holds its lock while it opens, uses and closes its own connection, so the slots also
+    bound the connections it takes from the server.
+    """
+    if n_slots <= 1:
+        with FileLock(lock_file):
+            yield
+        return
+    stem, suffix = os.path.splitext(lock_file)
+    paths = [f'{stem}_{slot}{suffix}' for slot in range(n_slots)]
+    start = random.randrange(n_slots)
+    for offset in range(n_slots):
+        lock = FileLock(paths[(start + offset) % n_slots])
+        try:
+            lock.acquire(timeout = 0)
+        except Timeout:
+            continue
+        try:
+            yield
+        finally:
+            lock.release()
+        return
+    with FileLock(paths[start]):
+        yield
+
+
 def select(
         config: any,
         rows: list[str],
@@ -866,7 +882,8 @@ def select(
         from_mapping_db: bool = False,
         db_name: str | None = None,
         locked: bool = False,
-        db_lock = None) -> list[list]:
+        db_lock = None,
+        lock_slots: int = 1) -> list[list]:
     
     if len(rows) == 0:
         row_str = '*'
@@ -1021,7 +1038,7 @@ def select(
         broken = False
         try:
             if locked:
-                with FileLock(db_lock_file):
+                with slot_lock(db_lock_file, lock_slots):
                     results = run_select()
             else:
                 results = run_select()

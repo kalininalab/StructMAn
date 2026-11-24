@@ -19,9 +19,11 @@ from structman.lib.output.interfaces import init_aggregated_interface_table, ini
 from structman.lib.output import out_generator
 from structman.base_utils import base_utils
 from structman.base_utils import ray_utils
-from structman.base_utils.config_class import Config
+from structman.base_utils.config_class import Config, output_name
 from structman.lib.output import out_utils
 from structman.lib.output import alignments as alignments_package
+from structman.lib.output import interacting_positions as interacting_package
+from structman.lib.output import protein_outputs
 
 def writeStatFile(out_file, mutation_dict, class_dict, tag_map, stat_dict=None):
     class Count_helper:
@@ -132,7 +134,8 @@ def writeStatFile(out_file, mutation_dict, class_dict, tag_map, stat_dict=None):
     f.close()
 
 
-def create_structguy_project_file(config, outfolder, session_id, structguy_project_file, feature_file, sequences_file, most_common_snv_value_tag, snv_labels, multi_savs_file):
+def create_structguy_project_file(config, outfolder, session_id, structguy_project_file, feature_file, sequences_file, most_common_snv_value_tag, snv_labels, multi_savs_file,
+                                  interacting_positions_file=None, expanded_features_file=None):
     project_file_template_path = f'{settings.SCRIPTS_DIR}/structguy_project_template.conf'
     f = open(project_file_template_path,'r')
     lines = f.readlines()
@@ -144,6 +147,8 @@ def create_structguy_project_file(config, outfolder, session_id, structguy_proje
         dataset_name = infile.rsplit("/",1)[1].rsplit('.',1)[0]
     else:
         dataset_name = infile.rsplit('.',1)[0]
+    # StructGuy names its own outputs after it, in the same folder.
+    dataset_name = output_name(dataset_name, config.search_mode)
 
     msa_db_path = f'{config.tmp_folder}/MSA/'
 
@@ -154,6 +159,15 @@ def create_structguy_project_file(config, outfolder, session_id, structguy_proje
     lines.append(f'Path_to_multi_savs_table = {multi_savs_file}\n')
     lines.append(f'dataset_name = {dataset_name}\n')
     lines.append(f'Path_to_structman_features_file = {abs_path_feature_file}\n')
+    # The ranked interacting positions (output/interacting_positions.py); StructGuy builds its
+    # feature table from the expanded one when it is given.
+    if interacting_positions_file is not None:
+        lines.append(f'Path_to_structman_interacting_positions_file = {os.path.abspath(interacting_positions_file)}\n')
+    if expanded_features_file is not None:
+        lines.append(f'Path_to_structman_expanded_features_file = {os.path.abspath(expanded_features_file)}\n')
+    # The alignment matrices, StructGuy's 'structural' stacked alignment
+    if config.fetch_alignments:
+        lines.append(f'Path_to_structman_alignments_folder = {os.path.abspath(alignments_package.alignment_folder_of(config, outfolder))}\n')
     lines.append(f'Path_to_sequences_file = {sequences_file}\n')
     lines.append(f'outfolder = {outfolder}\n')
 
@@ -175,6 +189,43 @@ def create_structguy_project_file(config, outfolder, session_id, structguy_proje
 
 
 
+def resolve_residue(structure_data_dict: dict, structure_id: str, chain: str, res_contig,
+                    chain_origins: dict | None = None):
+    """The residue id of a 1-based residue contig, from the chain's Parse_Data.
+
+    A symmetry copy has no Structure of its own: its residues are numbered in the kept chain
+    it copies (Complex.Chain_Origins, rin._interfaces), so it is resolved through that
+    chain. Raises KeyError, IndexError or ValueError when the residue cannot be resolved.
+    """
+    if chain_origins:
+        chain = chain_origins.get(chain, chain)
+    contig = int(res_contig)
+    if contig < 1:
+        raise IndexError(f'residue contig {contig} out of range')
+    return structure_data_dict[structure_id][chain][contig - 1]
+
+
+def residue_recommendation(recommended_residue: str | None, structure_data_dict: dict) -> str | None:
+    """'<structure id>:<chain> <residue id>' for a stored '<structure id>:<chain> <contig>'
+    (RS_Position_Interface.Recommended_Residue), in the style of the Recommended Structure
+    column. Anything that cannot be resolved is returned as stored."""
+    try:
+        struct_id_chain_id, res_contig = recommended_residue.split()
+        structure_id, chain = struct_id_chain_id.split(':')
+        res_nr = resolve_residue(structure_data_dict, structure_id, chain, res_contig)
+    except (AttributeError, ValueError, KeyError, IndexError):
+        return recommended_residue
+    return f'{struct_id_chain_id} {res_nr}'
+
+
+def pos_pos_recommendation(structure_id: str, chain_a: str, res_nr_a, chain_b: str, res_nr_b) -> str:
+    """The position-position table's residue pair: '<structure id> <chain>:<residue> <chain>:<residue>'.
+
+    Chain names (auth_asym_id, e.g. 'B-2') and residue ids (negative numbers, insertion
+    codes) contain neither ':' nor spaces, so the pair splits unambiguously."""
+    return f'{structure_id} {chain_a}:{res_nr_a} {chain_b}:{res_nr_b}'
+
+
 def init_classification_table(class_file, obj_only = False):
     classification_output = out_generator.OutputGenerator()
 
@@ -185,16 +236,26 @@ def init_classification_table(class_file, obj_only = False):
 
     return classification_output, f
 
-def generate_multi_sav_table(config: Config, outfile, session_id, snv_position_dict, position_dict, protein_dict):
+def generate_multi_sav_table(config: Config, outfile, session_id, snv_position_dict, position_dict, protein_dict) -> list[tuple[int, str, str, str | None]]:
+    """Writes the multi SAV table, a line per session row: identical multi SAVs of input entries fused
+    into one protein share their Multi_Mutation row, but each keeps its own tags.
+
+    Returns (protein database id, SAVs, tags, input entry or None) per line.
+    """
     table = 'RS_Multi_Mutation_Session'
     columns = ['Multi_Mutation', 'Tags']
+    with_input_ids = database.session_input_ids_enabled(config)
+    if with_input_ids:
+        columns.append('Input_Id')
     eq_cols = {'Session': session_id}
 
     results = select(config, columns, table, equals_rows=eq_cols)
 
-    mm_tag_dict = {}
+    mm_tag_dict: dict[int, list[tuple[str, str | None]]] = {}
     for row in results:
-        mm_tag_dict[row[0]] = row[1]
+        if row[0] not in mm_tag_dict:
+            mm_tag_dict[row[0]] = []
+        mm_tag_dict[row[0]].append((row[1], row[2] if with_input_ids else None))
 
     table = 'Multi_Mutation'
     columns = ['Multi_Mutation_Id', 'SNVs', 'Indels', 'Wildtype_Protein', 'Mutant_Protein']
@@ -225,6 +286,7 @@ def generate_multi_sav_table(config: Config, outfile, session_id, snv_position_d
         config.logger.info(f'Size of Multi Sav List: {len(multi_sav_list)}')
 
     lines = ['Protein ID\tSAVs\tTags\n']
+    multi_sav_records = []
 
     for mm_db_id, snv_db_ids, wt_prot_db_id, mut_prot_db_id in multi_sav_list:
         aacs = []
@@ -233,12 +295,116 @@ def generate_multi_sav_table(config: Config, outfile, session_id, snv_position_d
             pos_nr, aa1, prot_db_id = position_dict[pos_db_id]
             prot_id = protein_dict[prot_db_id][0]
             aacs.append(f'{aa1}{pos_nr}{aa2}')
-        line = f'{prot_id}\t{":".join(aacs)}\t{mm_tag_dict[mm_db_id]}\n'
-        lines.append(line)
-        
+        savs = ":".join(aacs)
+        for tags, input_id in mm_tag_dict[mm_db_id]:
+            lines.append(f'{prot_id}\t{savs}\t{tags}\n')
+            multi_sav_records.append((prot_db_id, savs, tags, input_id))
+
     f = open(outfile, 'w')
     f.write(''.join(lines))
     f.close()
+    return multi_sav_records
+
+
+def generate_input_measurement_table(config: Config, outfile, session_id, snv_input_rows, snv_position_dict, position_dict,
+                                     protein_dict, multi_sav_records) -> None:
+    """Writes every input entry's variants with the entry's own tags: a line per input entry and SAV or multi SAV.
+
+    Input entries with identical sequences are one protein, and the features table has a row per SNV of it
+    with the tags of all its entries mixed. Here they are apart again (RS_Protein_Session, RS_SNV_Session and
+    RS_Multi_Mutation_Session have a row per entry), each with its protein tags (e.g. its function type) and
+    its own variant tags (e.g. its measured value). StructGuy reads its measurements from this table.
+    """
+    input_protein_tags = database.getInputTagsFromSession(session_id, config)
+
+    def entries_of(prot_db_id, input_id) -> list[tuple[str, str]]:
+        # (input entry, its protein tags) of a session row; one without an Input_Id belongs to the protein's own entry
+        entries = input_protein_tags.get(prot_db_id, [])
+        if input_id is None:
+            if len(entries) > 0:
+                return entries[:1]
+            return [(protein_dict[prot_db_id][6] or protein_dict[prot_db_id][0], '')]
+        for entry in entries:
+            if entry[0] == input_id:
+                return [entry]
+        return [(input_id, '')]
+
+    lines = ['Input Protein ID\tPrimary Protein ID\tFunction Type\tProtein Tags\tVariant\tTags\n']
+
+    def add_lines(prot_db_id, variant, tags, input_id):
+        prot_id = protein_dict[prot_db_id][0]
+        for entry_id, protein_tags in entries_of(prot_db_id, input_id):
+            function_type = out_utils.get_function_type_from_tags(protein_tags)
+            lines.append(f'{entry_id}\t{prot_id}\t{function_type}\t{protein_tags}\t{variant}\t{tags}\n')
+
+    for snv_db_id, rows in snv_input_rows.items():
+        if snv_db_id not in snv_position_dict:
+            continue
+        pos_db_id, aa2 = snv_position_dict[snv_db_id]
+        if pos_db_id not in position_dict:
+            continue
+        pos_nr, aa1, prot_db_id = position_dict[pos_db_id]
+        for input_id, tags in rows:
+            add_lines(prot_db_id, f'{aa1}{pos_nr}{aa2}', tags, input_id)
+
+    for prot_db_id, savs, tags, input_id in multi_sav_records:
+        add_lines(prot_db_id, savs, tags, input_id)
+
+    with open(outfile, 'w') as f:
+        f.write(''.join(lines))
+    if config.verbosity >= 1:
+        config.logger.info(f'Wrote {len(lines) - 1} input entry variants to {outfile}')
+
+def interacting_positions_features(config: Config) -> int | None:
+    """The number of partners whose features the expanded table gets (--local_features, capped),
+    or None when the database has no Interacting_Positions column
+    (repairDB.has_position_interaction_columns) and there is no interacting positions output."""
+    from structman.lib import repairDB
+
+    n_features = int(getattr(config, 'local_features', 0) or 0)
+    if not repairDB.has_position_interaction_columns(config):
+        if config.verbosity >= 1 or n_features > 0:
+            config.logger.warning('No interacting positions output: the database has no Interacting_Positions column')
+        return None
+
+    maximum = int(getattr(config, 'position_interaction_max', 20))
+    if n_features > maximum:
+        config.logger.warning(f'--local_features {n_features} capped at position_interaction_max = {maximum}')
+        n_features = maximum
+    return n_features
+
+
+def interacting_positions_files(outfile: str, n_features: int) -> tuple[str, str | None]:
+    """(.interacting_positions.tsv, .expanded_features_<N>.tsv or None) of an output stem."""
+    exp_file = f'{outfile}.expanded_features_{n_features}.tsv' if n_features > 0 else None
+    return f'{outfile}.interacting_positions.tsv', exp_file
+
+
+def open_interacting_positions_files(config: Config, outfile: str, n_features: int | None, read_lock=None):
+    """(lookup, .interacting_positions.tsv, .expanded_features_<N>.tsv or None); all None when
+    n_features is None (interacting_positions_features)."""
+    if n_features is None:
+        return None, None, None
+
+    ip_file, exp_file = interacting_positions_files(outfile, n_features)
+    if os.path.isfile(ip_file):
+        os.remove(ip_file)
+    ip_f = interacting_package.init_interacting_positions_table(ip_file)
+
+    exp_f = None
+    if exp_file is not None:
+        if os.path.isfile(exp_file):
+            os.remove(exp_file)
+        exp_f = open(exp_file, 'w')
+
+    return interacting_package.InteractingPositionsLookup(config, n_features, read_lock=read_lock), ip_f, exp_f
+
+
+def open_interacting_positions_outputs(config: Config, outfile: str):
+    """(lookup, .interacting_positions.tsv, .expanded_features_<N>.tsv or None); all None when the
+    database has no Interacting_Positions column (repairDB.has_position_interaction_columns)."""
+    return open_interacting_positions_files(config, outfile, interacting_positions_features(config))
+
 
 def class_and_feature_table_main_loop(
         snv_map: dict,
@@ -259,10 +425,19 @@ def class_and_feature_table_main_loop(
         feat_f: IO,
         max_rows_at_a_time: int = 5000000,
         alignment_annotations: dict | None = None,
+        interacting: 'interacting_package.InteractingPositionsLookup | None' = None,
+        ip_f: IO | None = None,
+        exp_f: IO | None = None,
+        log_timings: bool = True,
 ) -> tuple[dict, dict, dict, dict, dict]:
     # alignment_annotations, when given, is filled in place with
     # {prot_db_id: {position number: alignments.position_annotation(...)}}, the
     # per-position values the --fetch_alignments matrices take from this table.
+    #
+    # interacting, when given, reads the interacting positions batch by batch of position_list:
+    # ip_f gets one row per position (.interacting_positions.tsv), exp_f, when given, every
+    # feature row again with the partners' features appended (.expanded_features_<N>.tsv).
+    interacting_batch = max(1, int(getattr(config, 'interacting_positions_batch', 1000)))
 
     main_loop_counter = 0
     stat_dict = {}
@@ -273,17 +448,23 @@ def class_and_feature_table_main_loop(
 
     position_dict: dict[int, tuple[int, str, int]] = {}
 
+    # The positional features (integrated, structural, RIN; 765 columns) are the same in every
+    # SNV row of a position, so they are rendered once per position and added to each row as a
+    # block. Rendering them was most of the loop's time.
+    positional_block = out_generator.OutputGenerator()
+
     while((main_loop_counter)*max_rows_at_a_time <= len(position_list)):
         if config.verbosity >= 2:
                 t4 = time.time()
   
 
-        if config.verbosity >= 3:
+        if config.verbosity >= 3 and log_timings:
             config.logger.info(f'Processing row {main_loop_counter*max_rows_at_a_time} till {(main_loop_counter+1)*max_rows_at_a_time}')
         
         if config.verbosity >= 2:
             t5 = time.time()
-            config.logger.info(f"Time for classificationOutput part 5: {t5 - t4} {main_loop_counter=}")
+            if log_timings:
+                config.logger.info(f"Time for classificationOutput part 5: {t5 - t4} {main_loop_counter=}")
 
         if config.verbosity >= 7:
             if len(snv_map) > 0:
@@ -291,7 +472,10 @@ def class_and_feature_table_main_loop(
 
         warn_count = 0
 
-        for row in position_list[(main_loop_counter*max_rows_at_a_time):((main_loop_counter+1)*max_rows_at_a_time)]:
+        chunk = position_list[(main_loop_counter*max_rows_at_a_time):((main_loop_counter+1)*max_rows_at_a_time)]
+        for row_index, row in enumerate(chunk):
+            if interacting is not None and row_index % interacting_batch == 0:
+                interacting.prepare(chunk[row_index:row_index + interacting_batch])
             (
                 internal_pos_db_id,
                 position_number,
@@ -317,18 +501,12 @@ def class_and_feature_table_main_loop(
             
             if packed_pos_data is None:
                 mappings = mappings_package.Mappings(init_none = True)
-                microminer_features = mappings_package.Microminer_features(init_none=True)
                 if config.verbosity >= 6:
                     config.logger.info(f'Position Data is None for Mutation db id {internal_pos_db_id} (Protein db id {prot_db_id})')
             else:
                 try:
-                    packed_mappings, packed_mm_features = base_utils.unpack(packed_pos_data)
-                    mappings = base_utils.unpack(packed_mappings)
-                    microminer_features = base_utils.unpack(packed_mm_features)
-                    if microminer_features is None:
-                        microminer_features = mappings_package.Microminer_features(init_none=True)
-                        if config.verbosity >= 6:
-                            config.logger.info(f'Microminer features are None for {internal_pos_db_id=} {prot_db_id=}')
+                    # Position_Data is the packed Mappings of the position.
+                    mappings = base_utils.unpack(packed_pos_data)
                     if mappings is None:
                         mappings = mappings_package.Mappings(init_none=True)
                 except:
@@ -361,6 +539,10 @@ def class_and_feature_table_main_loop(
             if input_id is None:
                 input_id = prot_id
 
+            if ip_f is not None:
+                ip_row = interacting.table_row(internal_pos_db_id) or ('-', '-', '-', '-', '-')
+                ip_f.write('\t'.join([str(input_id), str(prot_id), str(u_ac), str(wt_aa), str(position_number), *ip_row]) + '\n')
+
             classification_output.add_value('Input Protein ID', input_id)
             classification_output.add_value('Primary Protein ID', prot_id)
             classification_output.add_value('Uniprot-Ac', u_ac)
@@ -387,17 +569,6 @@ def class_and_feature_table_main_loop(
                 alignment_annotations[prot_db_id][position_number] = alignments_package.position_annotation(
                     integrated_features.simple_class, recommended_structure)
 
-            """
-            try:
-                recommended_structure_words = recommended_structure.split(':')
-                if len(recommended_structure_words) == 3:
-                    recommended_structure = ':'.join(recommended_structure_words) + f':{wt_aa}'
-                elif len(recommended_structure_words) == 4:
-                    struct_aa = string_decodes[31][int(recommended_structure_words[3])]
-                    recommended_structure = ':'.join(recommended_structure_words[:3]) + f':{struct_aa}'
-            except:
-                ...
-            """
             if recommended_structure != '-' and recommended_structure != '':
                 try:
                     struct_id_chain_id, res_contig_aa = recommended_structure.split()
@@ -427,17 +598,6 @@ def class_and_feature_table_main_loop(
             classification_output.add_value('Coverage', cov)
             classification_output.add_value('Resolution', resolution)
 
-            """
-            try:
-                max_seq_structure_words = max_seq_structure.split(':')
-                if len(max_seq_structure_words) == 3:
-                    max_seq_structure = ':'.join(max_seq_structure_words) + f':{wt_aa}'
-                elif len(max_seq_structure_words) == 4:
-                    struct_aa = string_decodes[31][int(max_seq_structure_words[3])]
-                    max_seq_structure = ':'.join(max_seq_structure_words[:3]) + f':{struct_aa}'
-            except:
-                ...
-            """
             
             if max_seq_structure != '-' and max_seq_structure != '':
                 struct_id_chain_id, res_contig_aa = max_seq_structure.split()
@@ -487,7 +647,8 @@ def class_and_feature_table_main_loop(
                     interface_output.add_value('Position', position_number)
                     interface_output.add_value('Interface Number', interface_number)
                     interface_output.add_value('Interface Structure Recommendation', interface_structure_recommendation)
-                    interface_output.add_value('Position Structure Recommendation', recommended_interface_residue)
+                    interface_output.add_value('Position Structure Recommendation',
+                                               residue_recommendation(recommended_interface_residue, structure_data_dict))
 
                     interface_f.write(interface_output.pop_line())
 
@@ -497,6 +658,11 @@ def class_and_feature_table_main_loop(
             else:
                 if config.verbosity >= 6:
                     config.logger.info(f'Processing SNVs in unpacked rows part: {internal_pos_db_id} {wt_aa} {position_number} {prot_id}')
+
+            integrated_features.add_to_output_object(positional_block)
+            structural_features.add_to_output_object(positional_block)
+            rin_based_features.add_to_output_object(positional_block)
+            positional_values = positional_block.pop_values()
 
             for snv_database_id in snv_map[internal_pos_db_id]:
                 new_aa = snv_map[internal_pos_db_id][snv_database_id]
@@ -514,10 +680,7 @@ def class_and_feature_table_main_loop(
 
                 feature_output.add_value('Function Type', function_type)
 
-                integrated_features.add_to_output_object(feature_output)
-                structural_features.add_to_output_object(feature_output)
-                rin_based_features.add_to_output_object(feature_output)
-                microminer_features.add_to_output_object(feature_output)
+                feature_output.add_block(positional_block.columns, positional_values)
 
                 try:
                     KDmean = abs(residue_consts.HYDROPATHY[wt_aa] - residue_consts.HYDROPATHY[new_aa])
@@ -562,10 +725,16 @@ def class_and_feature_table_main_loop(
                 feature_output.add_value('Total change', total_change)
 
                 if not feature_header_written:
-                    feat_f.write(feature_output.get_header())
+                    feature_header = feature_output.get_header()
+                    feat_f.write(feature_header)
+                    if exp_f is not None:
+                        exp_f.write(f'{feature_header[:-1]}\t{interacting.feature_header()}\n')
                     feature_header_written = True
 
-                feat_f.write(feature_output.pop_line())
+                feature_line = feature_output.pop_line()
+                feat_f.write(feature_line)
+                if exp_f is not None:
+                    exp_f.write(f'{feature_line[:-1]}\t{interacting.feature_segment(internal_pos_db_id)}\n')
 
         
         main_loop_counter += 1
@@ -573,7 +742,7 @@ def class_and_feature_table_main_loop(
         if warn_count >= 10:
             config.logger.info(f'In total {warn_count} warnings happened')
 
-        if config.verbosity >= 2:
+        if config.verbosity >= 2 and log_timings:
             t6 = time.time()
             config.logger.info(f"Time for classificationOutput part 5.2: {t6 - t5}")
 
@@ -581,6 +750,10 @@ def class_and_feature_table_main_loop(
     feat_f.close()
     if config.ppi_data_available:
         interface_f.close()
+    if ip_f is not None:
+        ip_f.close()
+    if exp_f is not None:
+        exp_f.close()
 
     return pos_info_map, snv_tag_map, position_dict, stat_dict
 
@@ -784,8 +957,12 @@ def classificationOutput(
         outfolder: str, 
         session_name: str, 
         session_id: int | str,
-        enhance_network: bool = True) -> dict | None:
-    
+        enhance_network: bool = True) -> bool:
+    """The output tables of a session, and with fetch_alignments its alignment matrices. The
+    per-protein rows and the matrices are written by protein_outputs, in parallel; the session
+    wide tables (PPI, network, position-position, multi SAVs, StructGuy project) here. True when
+    the matrices were written."""
+
     outfile: str = f'{outfolder}/{session_name}'
 
     if config.verbosity >= 2:
@@ -810,7 +987,11 @@ def classificationOutput(
     if config.verbosity >= 3:
         config.logger.info(f'Size of tag_map: {len(tag_map)}')
 
-    position_list, struct_ids = database.getPositions(list(tag_map.keys()), config)
+    # Only which protein a position belongs to: protein_outputs reads the positions themselves,
+    # a group of proteins per task.
+    protein_of_position = protein_outputs.proteins_of_positions(config, list(tag_map.keys()))
+    # The structures of the position-position table's residues (the PPI branch adds them).
+    struct_ids: set[str] = set()
 
     if config.verbosity >= 2:
         t2 = time.time()
@@ -818,10 +999,15 @@ def classificationOutput(
 
     table = 'RS_SNV_Session'
     columns = ['SNV', 'Tag']
+    with_input_ids = database.session_input_ids_enabled(config)
+    if with_input_ids:
+        columns.append('Input_Id')
 
     results = select(config, columns, table, equals_rows=eq_rows)
 
     snv_tag_map = {}
+    # SNV -> [(input entry or None, tags)], a session row each: an SNV of fused input entries has one per entry
+    snv_input_rows: dict[int, list[tuple[str | None, str]]] = {}
     snv_ids = []
 
     most_common_snv_value_tag = None
@@ -829,11 +1015,19 @@ def classificationOutput(
     snv_labels = set()
 
     for row in results:
-        snv_ids.append(row[0])
-        snv_tags = row[1]
+        snv_tags = row[1] if row[1] is not None else ''
+
+        # The features table gets all tags of the SNV: one of fused input entries carries a value tag of each
+        if row[0] in snv_tag_map:
+            if len(snv_tags) > 0:
+                snv_tag_map[row[0]] = f'{snv_tag_map[row[0]]},{snv_tags}' if len(snv_tag_map[row[0]]) > 0 else snv_tags
+            snv_input_rows[row[0]].append((row[2] if with_input_ids else None, snv_tags))
+        else:
+            snv_ids.append(row[0])
+            snv_tag_map[row[0]] = snv_tags
+            snv_input_rows[row[0]] = [(row[2] if with_input_ids else None, snv_tags)]
 
         for snv_tag in snv_tags.split(','):
-            snv_tag_map[row[0]] = snv_tag
             if len(snv_tag) == 0:
                 continue
             if snv_tag[0] == '#':
@@ -880,7 +1074,7 @@ def classificationOutput(
     if config.verbosity >= 7:
         config.logger.info(f'SNV map in classificationOutput:\n{snv_map}')
 
-    prot_id_set: set[int] = set([x[2] for x in position_list])
+    prot_id_set: set[int] = set(protein_of_position.values())
 
     if len(prot_id_set) > 50:
         output_pos_pos = False
@@ -998,14 +1192,18 @@ def classificationOutput(
                 t254 = time.time()
 
         table = 'Complex'
-        columns = ['Complex_Id', 'PDB']
+        columns = ['Complex_Id', 'PDB', 'Chain_Origins']
 
         results = binningSelect(list(complex_ids), columns, table, config)
 
         complex_id_map = {}
+        # Per structure id, copy chain -> the kept chain it copies (Complex.Chain_Origins).
+        chain_origins_of: dict[str, dict[str, str]] = {}
         for row in results:
             complex_id_map[row[0]] = row[1]
             struct_ids.add(row[1])
+            chain_origins = base_utils.unpack(row[2]) if row[2] is not None else None
+            chain_origins_of[row[1]] = chain_origins if chain_origins else {}
 
 
         if config.verbosity >= 2:
@@ -1081,33 +1279,22 @@ def classificationOutput(
         # a pos-pos partner points at); the main loop fills its own entries.
         pos_info_map = {}
 
-    # Hoisted out of the PPI branch: the recommended-structure and max-seq-structure
-    # columns of the classification table resolve their residue numbers through this
-    # map, so it is needed whether or not PPI data exists. Built after the branch
-    # because the PPI branch extends struct_ids with the complexes it selected.
-    structure_data_list = database.get_parse_data_from_struct_ids(list(struct_ids), config)
-
+    # The residue ids of the position-position table; the per-protein tables read their own
+    # structures (protein_outputs).
     structure_data_dict = {}
-    for struct_db_id, struct_id, chain, packed_parse_data in structure_data_list:
-        if struct_id not in structure_data_dict:
-            structure_data_dict[struct_id] = {}
-        (seq_res_map, template_seq) = base_utils.unpack(packed_parse_data)
-        structure_data_dict[struct_id][chain] = seq_res_map
+    if config.ppi_data_available and output_pos_pos:
+        for struct_db_id, struct_id, chain, packed_parse_data in database.get_parse_data_from_struct_ids(list(struct_ids), config):
+            if struct_id not in structure_data_dict:
+                structure_data_dict[struct_id] = {}
+            (seq_res_map, template_seq) = base_utils.unpack(packed_parse_data)
+            structure_data_dict[struct_id][chain] = seq_res_map
 
     if config.verbosity >= 2:
         t25 = time.time()
         config.logger.info(f"Time for classificationOutput part 2.5: {t25 - t24}")
 
-    class_files = []
-
     class_file = f"{outfile}.classification.tsv"
-    class_files.append(class_file)
-    if os.path.isfile(class_file):
-        os.remove(class_file)
-
     feature_file = f"{outfile}.features.tsv"
-    if os.path.isfile(feature_file):
-        os.remove(feature_file)
 
     multi_sav_table_file = f'{outfile}.multi_savs.tsv'
     if os.path.isfile(multi_sav_table_file):
@@ -1138,8 +1325,6 @@ def classificationOutput(
 
     if config.ppi_data_available:
         interface_file = f'{outfile}.interfaces.tsv'
-        if os.path.isfile(interface_file):
-            os.remove(interface_file)
 
         if output_pos_pos:
             pos_pos_file = f'{outfile}.position_positions_interactions.tsv'
@@ -1162,36 +1347,32 @@ def classificationOutput(
         t4 = time.time()
         config.logger.info(f"Time for classificationOutput part 4: {t4 - t3}")
 
-    classification_output, f = init_classification_table(class_file)
-    feature_output, feat_f = init_feature_table(feature_file)
-    create_structguy_project_file(config, outfolder, session_id, structguy_project_file, feature_file, sequences_file, most_common_snv_value_tag, snv_labels, multi_sav_table_file)
-
-    if config.ppi_data_available:
-        interface_output, interface_f = init_aggregated_interface_table(interface_file)
+    n_features = interacting_positions_features(config)
+    if n_features is not None:
+        ip_file, exp_file = interacting_positions_files(outfile, n_features)
     else:
-        interface_output = None
-        interface_f = None
-
-    max_rows_at_a_time = 5000000
+        ip_file = exp_file = None
+    create_structguy_project_file(config, outfolder, session_id, structguy_project_file, feature_file, sequences_file, most_common_snv_value_tag, snv_labels, multi_sav_table_file,
+                                  interacting_positions_file = ip_file,
+                                  expanded_features_file = exp_file)
 
     if config.verbosity >= 2:
         t5 = time.time()
         config.logger.info(f"Time for classificationOutput part 4.1: {t5 - t4}")
 
+    # The classification, feature, interface and interacting positions tables, and the
+    # alignment matrices, a group of proteins per task.
+    protein_results = protein_outputs.write_protein_outputs(
+        config, outfolder, outfile, protein_of_position, protein_dict,
+        tables=True, matrices=bool(config.fetch_alignments),
+        tag_map=tag_map, snv_map=snv_map, snv_tag_map=snv_tag_map,
+        position_interface_map=position_interface_map, interface_dict=interface_dict,
+        n_features=n_features, pos_info=bool(config.ppi_data_available and output_pos_pos))
+    position_dict: dict[int, tuple[int, str, int]] = protein_results['position_dict']
+    pos_info_map.update(protein_results['pos_info_map'])
 
-    # Only kept when the alignment matrices are written, which read it back.
-    alignment_annotations = {} if config.fetch_alignments else None
-
-    position_dict: dict[int, tuple[int, str, int]]
-    pos_info_map, snv_tag_map, position_dict, stat_dict = class_and_feature_table_main_loop(
-        snv_map, position_list, protein_dict, tag_map, structure_data_dict,
-        pos_info_map, position_interface_map, interface_dict, snv_tag_map,
-        config,
-        classification_output, f,
-        interface_output, interface_f,
-        feature_output, feat_f,
-        max_rows_at_a_time = max_rows_at_a_time,
-        alignment_annotations = alignment_annotations)
+    if config.verbosity >= 2:
+        config.logger.info(f"Time for classificationOutput part 5 (protein outputs): {time.time() - t5}")
 
     if config.ppi_data_available:
         for prot_a_db_id in ppi_map:
@@ -1321,29 +1502,21 @@ def classificationOutput(
 
                     #config.logger.info(f'{prot_a_db_id=} {prot_a_id=} {pos_a_db_id=} {wt_aa_a=} {prot_b_db_id=} {prot_b_id=} {pos_b_db_id=} {wt_aa_b=} {position_number_b=} {pos_pos_i_obj.recommended_interaction=}')
 
+                    # The contigs are 1-based rows of the chains' Parse_Data. Chain B can be a
+                    # symmetry copy, whose residues are numbered in the kept chain it copies.
+                    chain_origins = chain_origins_of.get(rec_pdb_id)
                     try:
-                        # -1 because res_contig is a 1-based contig index (contig_help_map
-                        # starts at 1 in templateFiltering) while seq_res_map is a 0-based
-                        # list of residue numbers in sequence order. This lookup was the
-                        # only one of the four in this file missing it, so chain A's
-                        # residue came out one position too far along - and the last
-                        # residue of a chain raised IndexError and was silently dropped by
-                        # the `continue` below.
-                        res_nr_a = structure_data_dict[rec_pdb_id][chain_a][int(res_contig_a)-1]
-                    except IndexError as err:
-                        if config.verbosity >=3:
-                            config.logger.info(f'{err=} {rec_pdb_id=} {chain_a=} {res_contig_a=} {structure_data_dict[rec_pdb_id][chain_a]=} {prot_a_id=} {pos_a_db_id=} {wt_aa_a=} {position_number_a=}')
-                        #raise IndexError(f'{err=} {rec_pdb_id=} {chain_a=} {res_contig_a=} {structure_data_dict[rec_pdb_id][chain_a]=} {prot_a_id=} {pos_a_db_id=} {wt_aa_a=} {position_number_a=}')
-                        continue
-                    try:
-                        res_nr_b = structure_data_dict[rec_pdb_id][chain_b][int(res_contig_b)-1]
-                    except IndexError as err:
-                        if config.verbosity >=3:
-                            config.logger.info(f'{err=} {rec_pdb_id=} {chain_b=} {res_contig_b=} {structure_data_dict[rec_pdb_id][chain_b]=} {prot_b_id=} {pos_b_db_id=} {wt_aa_b=} {position_number_b=}')
-                        #raise IndexError(f'{err=} {rec_pdb_id=} {chain_b=} {res_contig_b=} {structure_data_dict[rec_pdb_id][chain_b]=} {prot_b_id=} {pos_b_db_id=} {wt_aa_b=} {position_number_b=}')
+                        res_nr_a = resolve_residue(structure_data_dict, rec_pdb_id, chain_a, res_contig_a, chain_origins)
+                        res_nr_b = resolve_residue(structure_data_dict, rec_pdb_id, chain_b, res_contig_b, chain_origins)
+                    except (KeyError, IndexError, ValueError) as err:
+                        if config.verbosity >= 3:
+                            config.logger.info(
+                                f'Position-position residues not resolved: {err=} {rec_pdb_id=} {chain_a=} {res_contig_a=} '
+                                f'{chain_b=} {res_contig_b=} {prot_a_id=} {pos_a_db_id=} {prot_b_id=} {pos_b_db_id=}')
                         continue
 
-                    pos_pos_output.add_value('Structure Recommendation', f'{rec_pdb_id}:{chain_a}-{res_nr_a}:{chain_b}-{res_nr_b}')
+                    pos_pos_output.add_value('Structure Recommendation',
+                                             pos_pos_recommendation(rec_pdb_id, chain_a, res_nr_a, chain_b, res_nr_b))
                     pos_pos_output.add_value('Interaction Score', pos_pos_interaction_score)
                     pos_pos_f.write(pos_pos_output.pop_line())
                 if inter_count == len(pos_pos_map[pos_a_db_id]):
@@ -1353,28 +1526,19 @@ def classificationOutput(
             if config.verbosity >= 2:
                 config.logger.info(f"After pos pos table write {count_1=} {count_2=}")
 
-    generate_multi_sav_table(config, multi_sav_table_file, session_id, snv_position_dict, position_dict, protein_dict)
+    multi_sav_records = generate_multi_sav_table(config, multi_sav_table_file, session_id, snv_position_dict, position_dict, protein_dict)
 
-    if os.path.isfile(f'{feature_file}.lock'):
-        os.remove(f'{feature_file}.lock')
-
-    if os.path.isfile(f'{class_file}.lock'):
-        os.remove(f'{class_file}.lock')
-
-    if config.ppi_data_available:
-        if os.path.isfile(f'{interface_file}.lock'):
-            os.remove(f'{interface_file}.lock')
+    generate_input_measurement_table(config, f'{outfile}.input_measurements.tsv', session_id, snv_input_rows,
+                                     snv_position_dict, position_dict, protein_dict, multi_sav_records)
 
     if config.verbosity >= 2:
         t6 = time.time()
         config.logger.info(f"Time for classificationOutput part 6: {t6 - t5}")
-
-    #writeStatFile(stat_file, position_list, {}, tag_map, stat_dict=stat_dict)
 
     if config.verbosity >= 2:
         t7 = time.time()
         config.logger.info(f"Time for classificationOutput part 7: {t7 - t6}")
         config.logger.info(f'=== Total time for classificationOutput: {t7-t0} ===')
 
-    return alignment_annotations
+    return bool(config.fetch_alignments)
 

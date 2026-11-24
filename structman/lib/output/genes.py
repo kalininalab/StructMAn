@@ -35,7 +35,7 @@ from structman.lib.database import database
 from structman.lib.globalAlignment import init_bp_aligner_class
 from structman.lib.database.database_core_functions import select
 from structman.lib.lib_utils import fuse_multi_mutations, generate_multi_mutation
-from structman.lib.output import out_generator, out_utils, massmodel
+from structman.lib.output import out_generator, out_utils
 from structman.base_utils.base_utils import resolve_path, calculate_chunksizes
 from structman.base_utils.ray_utils import ray_init
 from structman.lib.sdsc.mutations import MultiMutation
@@ -1219,24 +1219,14 @@ def create_gene_report(session_id, target, config, out_f, session_name):
         plot_dict.update(sub_plot_dict)
         uninterresting_isoform_pairs_dict.update(sub_uninterresting_isoform_pairs_dict)
 
-    blacklist = set()
-    for target in uninterresting_isoform_pairs_dict:
-        (insignificant_isoforms, uninterresting_isoform_pairs) = uninterresting_isoform_pairs_dict[target]
-        blacklist = blacklist | insignificant_isoforms
-
-    if config.verbosity >= 3:
-        print(f'Blacklist: {blacklist} {list(proteins.protein_map.keys())=}')
-
-    #massmodel.mass_model(session_id, config, out_f, with_multi_mutations = True, prot_db_ids = prot_db_ids, skip_individual_indel_mutants = True, blacklist = blacklist, update_proteins = proteins.protein_map)
-    complexes = massmodel.mass_model(session_id, config, out_f, with_multi_mutations = True, prot_db_ids = prot_db_ids, skip_individual_indel_mutants = True, blacklist = blacklist)
+    # The structure models of the isoforms (massmodel.mass_model, create_pymol_plot) are
+    # built on PDB format templates and are not part of the mmCIF pipeline, so the report
+    # has no model section.
 
     md_lines = [f"# **--- Gene Report for {session_name} ---**\n\n\n"]
     for target in targets:
         gene_class = gene_isoform_score_dict[target][5]
         model_plot_dicts = {}
-        aligned_sequences = plot_dict[target][4]
-        for isoform in gene_class.isoforms:
-           model_plot_dicts[isoform] = create_pymol_plot(config, out_f, isoform, uninterresting_isoform_pairs_dict[target][1], aligned_sequences, complexes)
         if target in plot_dict:
             md_lines += create_markdown(config, out_f, model_plot_dicts, gene_class.name, target, plot_dict[target])
         else:

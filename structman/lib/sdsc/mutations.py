@@ -5,12 +5,15 @@ from structman.lib.sdsc.sdsc_utils import doomsday_protocol
 from structman.base_utils.base_utils import Slotted_obj
 
 class MultiMutation(Slotted_obj):
-    __slots__ = ['wt_prot', 'mut_prot', 'snvs', 'indels', 'database_id', 'stored', 'tags', 'snv_db_ids', 'indel_db_ids']
+    __slots__ = ['wt_prot', 'mut_prot', 'snvs', 'indels', 'database_id', 'stored', 'tags', 'snv_db_ids', 'indel_db_ids', 'input_id']
 
-    def __init__(self, wt_prot, mut_prot, mutation_list, tags=None):
+    def __init__(self, wt_prot, mut_prot, mutation_list, tags=None, input_id=None):
 
         self.wt_prot = wt_prot
         self.mut_prot = mut_prot
+        # The input entry that asked for it. Sequence deduplication renames wt_prot to the
+        # survivor, which can carry the identical multi mutation of other entries as well.
+        self.input_id = input_id if input_id is not None else wt_prot
         self.snvs = {}
         self.indels = []
         if isinstance(tags, str):

@@ -12,8 +12,10 @@ from typing import NamedTuple
 import numpy as np
 
 from structman.scripts import createCustomDb
+from structman.scripts import createPdbAssemblyDb
 from structman.base_utils.base_utils import build_sequence_store
 from structman.base_utils.config_class import Config
+from structman.lib import afdb_online, mmcifParser
 from structman.lib.sdsc.protein import Proteins
 
 # The hit columns are grown as array.array and then reinterpreted as numpy without a
@@ -22,7 +24,6 @@ from structman.lib.sdsc.protein import Proteins
 # asserts it rather than leaving it to a silent reinterpretation.
 _CODE_TYPECODE = 'i'      # -> np.int32
 _OFFSET_TYPECODE = 'q'    # -> np.int64
-_CHAIN_TYPECODE = 'B'     # -> np.uint8
 
 def randomString(stringLength=10):
     """Generate a random string of fixed length """
@@ -94,10 +95,11 @@ class HitStore(NamedTuple):
     Rows are grouped by query protein, CSR style: the hits of protein `p` are the rows
     `row_offsets[p]:row_offsets[p + 1]`, and the protein ids themselves are a packed
     utf-8 blob with its own offsets (the same shape base_utils.build_sequence_store
-    already uses for sequences). PDB ids repeat enormously while the distinct set is
-    tiny, so they live in a string table and every row stores only its int32 code.
-    Chain names are a single ASCII byte, since parseHits drops every hit whose chain
-    name is longer than one character.
+    already uses for sequences). A hit names one target chain, `<structure id>:<chain>`
+    as the search DBs write it (mmcifParser.make_chain_id; '1A04-2:B', 'AF-P12345-F1:A').
+    Those ids repeat enormously while the distinct set is bounded by the search DB, so
+    they live in a string table and every row stores only its int32 code. The chain is
+    part of the string, so chain names of any length are carried.
 
     `aln_length` only exists so merge_parsed_chunks can keep its max-alignment-length
     tie-break; nothing downstream reads it, and search drops it before handing the
@@ -109,13 +111,12 @@ class HitStore(NamedTuple):
     prot_offsets: np.ndarray    # int64, n_prots + 1
     row_offsets: np.ndarray     # int64, n_prots + 1, CSR into the hit columns
 
-    # the pdb id string table
-    pdb_blob: np.ndarray        # uint8, packed pdb ids
-    pdb_offsets: np.ndarray     # int64, n_pdbs + 1
+    # the target chain id string table
+    target_blob: np.ndarray     # uint8, packed '<structure id>:<chain>' ids
+    target_offsets: np.ndarray  # int64, n_targets + 1
 
     # one entry per hit
-    pdb_codes: np.ndarray       # int32, index into the pdb table
-    chains: np.ndarray          # uint8, the chain name's single ASCII byte
+    target_codes: np.ndarray    # int32, index into the target table
     target_len: np.ndarray      # int32, the hit structure's sequence length
     aln_length: np.ndarray      # int32, merge-only, see above
 
@@ -125,7 +126,7 @@ class HitStore(NamedTuple):
 
     @property
     def n_hits(self) -> int:
-        return len(self.pdb_codes)
+        return len(self.target_codes)
 
 
 def empty_hit_store() -> HitStore:
@@ -133,10 +134,9 @@ def empty_hit_store() -> HitStore:
         prot_blob = np.empty(0, dtype = np.uint8),
         prot_offsets = np.zeros(1, dtype = np.int64),
         row_offsets = np.zeros(1, dtype = np.int64),
-        pdb_blob = np.empty(0, dtype = np.uint8),
-        pdb_offsets = np.zeros(1, dtype = np.int64),
-        pdb_codes = np.empty(0, dtype = np.int32),
-        chains = np.empty(0, dtype = np.uint8),
+        target_blob = np.empty(0, dtype = np.uint8),
+        target_offsets = np.zeros(1, dtype = np.int64),
+        target_codes = np.empty(0, dtype = np.int32),
         target_len = np.empty(0, dtype = np.int32),
         aln_length = np.empty(0, dtype = np.int32),
     )
@@ -158,8 +158,8 @@ def decode_prot_ids(store: HitStore) -> list[str]:
     return _decode_blob(store.prot_blob, store.prot_offsets)
 
 
-def decode_pdb_table(store: HitStore) -> list[str]:
-    return _decode_blob(store.pdb_blob, store.pdb_offsets)
+def decode_target_table(store: HitStore) -> list[str]:
+    return _decode_blob(store.target_blob, store.target_offsets)
 
 
 def drop_aln_length(store: HitStore) -> HitStore:
@@ -172,42 +172,39 @@ def build_self_hit_store(prot_ids: list[str], seq_lens: list[int]) -> HitStore:
     """PDB chains hitting their own structures, in the shape parseHits produces.
 
     Both callers used to spell this out themselves and both were left behind when the
-    hit map changed shape last time, so there is one definition. A chain name that is
-    not a single character contributes no hit - the same rule parseHits applies - but
-    the protein still gets its (empty) block, so the membership tests in search see it.
+    hit map changed shape last time, so there is one definition. A PDB input chain is an
+    assembly chain id ('1A04-2:B', see assembly_retrieval), the same id the search DB
+    gives that chain, so it is its own target. Any other id contributes no hit, but the
+    protein still gets its (empty) block, so the membership tests in search see it.
     """
-    pdb_table: list[str] = []
-    pdb_code_of: dict[str, int] = {}
+    target_table: list[str] = []
+    target_code_of: dict[str, int] = {}
 
-    pdb_codes = array(_CODE_TYPECODE)
-    chains = array(_CHAIN_TYPECODE)
+    target_codes = array(_CODE_TYPECODE)
     target_len = array(_CODE_TYPECODE)
     row_offsets = array(_OFFSET_TYPECODE, [0])
 
     for prot_id, seq_len in zip(prot_ids, seq_lens):
-        pdb_id, _, chain = prot_id.partition(':')
-        if len(chain) == 1:
-            code = pdb_code_of.get(pdb_id)
+        if mmcifParser.is_assembly_chain_id(prot_id):
+            code = target_code_of.get(prot_id)
             if code is None:
-                code = len(pdb_table)
-                pdb_code_of[pdb_id] = code
-                pdb_table.append(pdb_id)
-            pdb_codes.append(code)
-            chains.append(ord(chain))
+                code = len(target_table)
+                target_code_of[prot_id] = code
+                target_table.append(prot_id)
+            target_codes.append(code)
             target_len.append(seq_len)
-        row_offsets.append(len(pdb_codes))
+        row_offsets.append(len(target_codes))
 
-    pdb_blob, pdb_offsets = build_sequence_store(pdb_table)
+    target_blob, target_offsets = build_sequence_store(target_table)
     prot_blob, prot_offsets = build_sequence_store(list(prot_ids))
 
     return HitStore(
         prot_blob = prot_blob,
         prot_offsets = prot_offsets,
         row_offsets = np.frombuffer(row_offsets, dtype = np.int64),
-        pdb_blob = pdb_blob,
-        pdb_offsets = pdb_offsets,
-        pdb_codes = np.frombuffer(pdb_codes, dtype = np.int32),
-        chains = np.frombuffer(chains, dtype = np.uint8),
+        target_blob = target_blob,
+        target_offsets = target_offsets,
+        target_codes = np.frombuffer(target_codes, dtype = np.int32),
         target_len = np.frombuffer(target_len, dtype = np.int32),
         # A self hit's alignment is the whole chain, which is what the tuple version
         # of this put in both fields.
@@ -230,7 +227,7 @@ def _concat_offsets(offset_arrays: list[np.ndarray]) -> np.ndarray:
 
 
 def concat_stores(stores: list[HitStore]) -> HitStore:
-    """The stores' protein blocks one after another, sharing one pdb string table.
+    """The stores' protein blocks one after another, sharing one target string table.
 
     Protein ids are not deduplicated here - a protein appearing in two stores keeps two
     blocks, which is what _resolve_prot_collisions exists to fix. Every input must
@@ -243,34 +240,33 @@ def concat_stores(stores: list[HitStore]) -> HitStore:
     if len(stores) == 1:
         return stores[0]
 
-    # One global pdb table. Each store's codes are then translated with a single
+    # One global target table. Each store's codes are then translated with a single
     # vectorised gather rather than a python lookup per row.
-    pdb_table: list[str] = []
-    pdb_code_of: dict[str, int] = {}
+    target_table: list[str] = []
+    target_code_of: dict[str, int] = {}
     remaps: list[np.ndarray] = []
 
     for store in stores:
-        local_table = decode_pdb_table(store)
+        local_table = decode_target_table(store)
         remap = np.empty(len(local_table), dtype = np.int32)
-        for local_code, pdb_id in enumerate(local_table):
-            code = pdb_code_of.get(pdb_id)
+        for local_code, target_id in enumerate(local_table):
+            code = target_code_of.get(target_id)
             if code is None:
-                code = len(pdb_table)
-                pdb_code_of[pdb_id] = code
-                pdb_table.append(pdb_id)
+                code = len(target_table)
+                target_code_of[target_id] = code
+                target_table.append(target_id)
             remap[local_code] = code
         remaps.append(remap)
 
-    pdb_blob, pdb_offsets = build_sequence_store(pdb_table)
+    target_blob, target_offsets = build_sequence_store(target_table)
 
     return HitStore(
         prot_blob = np.concatenate([store.prot_blob for store in stores]),
         prot_offsets = _concat_offsets([store.prot_offsets for store in stores]),
         row_offsets = _concat_offsets([store.row_offsets for store in stores]),
-        pdb_blob = pdb_blob,
-        pdb_offsets = pdb_offsets,
-        pdb_codes = np.concatenate([remap[store.pdb_codes] for remap, store in zip(remaps, stores)]),
-        chains = np.concatenate([store.chains for store in stores]),
+        target_blob = target_blob,
+        target_offsets = target_offsets,
+        target_codes = np.concatenate([remap[store.target_codes] for remap, store in zip(remaps, stores)]),
         target_len = np.concatenate([store.target_len for store in stores]),
         aln_length = np.concatenate([store.aln_length for store in stores]),
     )
@@ -287,7 +283,7 @@ def _resolve_prot_collisions(store: HitStore, prot_ids: list[str]) -> tuple[HitS
     split, which neither the chunking nor the parse loop can see.
 
     Merging is the same rule parseHits applies within a block: the longest alignment
-    for a (pdb, chain) wins, and first-appearance order decides the rest.
+    for a target chain wins, and first-appearance order decides the rest.
     """
     first_block_of: dict[str, int] = {}
     blocks_of: dict[str, list[int]] = {}
@@ -309,8 +305,7 @@ def _resolve_prot_collisions(store: HitStore, prot_ids: list[str]) -> tuple[HitS
         return store, 0
 
     row_offsets = store.row_offsets
-    pdb_codes = store.pdb_codes
-    chains = store.chains
+    target_codes = store.target_codes
     aln_length = store.aln_length
 
     index_parts: list[np.ndarray] = []
@@ -326,17 +321,16 @@ def _resolve_prot_collisions(store: HitStore, prot_ids: list[str]) -> tuple[HitS
             index_parts.append(np.arange(low, high, dtype = np.int64))
             n_rows += high - low
         else:
-            best: dict[tuple[int, int], tuple[int, int]] = {}
+            best: dict[int, tuple[int, int]] = {}
             for block in collided:
                 low, high = int(row_offsets[block]), int(row_offsets[block + 1])
-                block_pdb = pdb_codes[low:high].tolist()
-                block_chain = chains[low:high].tolist()
+                block_target = target_codes[low:high].tolist()
                 block_aln = aln_length[low:high].tolist()
                 for offset in range(high - low):
-                    entry_key = (block_pdb[offset], block_chain[offset])
-                    kept = best.get(entry_key)
+                    target_code = block_target[offset]
+                    kept = best.get(target_code)
                     if kept is None or block_aln[offset] > kept[1]:
-                        best[entry_key] = (low + offset, block_aln[offset])
+                        best[target_code] = (low + offset, block_aln[offset])
             index_parts.append(np.fromiter(
                 (row for row, _ in best.values()), dtype = np.int64, count = len(best)))
             n_rows += len(best)
@@ -350,8 +344,7 @@ def _resolve_prot_collisions(store: HitStore, prot_ids: list[str]) -> tuple[HitS
         prot_blob = prot_blob,
         prot_offsets = prot_offsets,
         row_offsets = new_row_offsets,
-        pdb_codes = pdb_codes[index],
-        chains = chains[index],
+        target_codes = target_codes[index],
         target_len = store.target_len[index],
         aln_length = aln_length[index],
     ), len(blocks_of)
@@ -373,8 +366,7 @@ def parseHits(
     # One row per stored hit, grown as typed C arrays and reinterpreted as numpy at the
     # end without a copy. The dict of 5-tuples this used to build cost ~400 bytes a hit
     # and had to be pickled object by object on the way back through ray's object store.
-    pdb_code_column = array(_CODE_TYPECODE)
-    chain_column = array(_CHAIN_TYPECODE)
+    target_code_column = array(_CODE_TYPECODE)
     target_len_column = array(_CODE_TYPECODE)
     aln_length_column = array(_CODE_TYPECODE)
 
@@ -390,16 +382,24 @@ def parseHits(
 
     n_lines: int = 0
 
-    # The same PDB codes recur enormously across the file (within one line's
-    # comma-separated target list and across many lines), while the universe of
-    # distinct values is tiny. They go into a string table, so the bytes->str decode
-    # and the id_add formatting happen once per distinct id and every row only carries
-    # its int32 code.
-    pdb_code_cache: dict[bytes, int] = {}
-    pdb_table: list[str] = []
+    # The same target chain ids recur enormously across the file (across many lines),
+    # while the universe of distinct values is bounded by the search DB. They go into a
+    # string table, so the split, the bytes->str decode and the id_add formatting happen
+    # once per distinct id and every row only carries its int32 code. Each target also
+    # gets the code of its structure (the part before the ':'), which is all the
+    # per-line collapse below needs; a plain int per target keeps this cache lean, since
+    # every parse worker holds its own.
+    target_code_cache: dict[bytes, int] = {}
+    target_table: list[str] = []
+    structure_of_target = array(_CODE_TYPECODE)
+    structure_code_cache: dict[bytes, int] = {}
 
-    # The hits of the query currently being read: (pdb_code, chain byte) -> row index,
-    # so a second, better alignment for the same chain overwrites its row in place.
+    # Targets that are not '<structure id>:<chain>': a search DB in the PDB format era's
+    # '1ABC-A' format. Counted rather than raised, so search can name the database.
+    n_bad_targets: int = 0
+
+    # The hits of the query currently being read: target code -> row index, so a
+    # second, better alignment for the same chain overwrites its row in place.
     #
     # Query blocks are grouped consecutively in mmseqs output (all hits for a query
     # appear on adjacent lines), so clearing this whenever the query changes means only
@@ -408,7 +408,7 @@ def parseHits(
     # hundred million. A query that does reappear later (mmseqs re-emitting it once per
     # internal target-database split) simply opens a second block with the same id,
     # which is exactly the collision _resolve_prot_collisions exists to resolve.
-    cur_rows: dict[tuple[int, int], int] = {}
+    cur_rows: dict[int, int] = {}
     last_query_bytes: bytes | None = None
 
     # This loop already allocated tens of millions of small containers while the process
@@ -416,7 +416,7 @@ def parseHits(
     # collection triggered along the way has to walk that whole heap, so the collections
     # cost far more here than they can reclaim: nothing built in this loop takes part in
     # reference cycles. The columns themselves are not even gc tracked any more, but the
-    # per-query map, the pdb cache and the line-local maps still are.
+    # per-query map, the target caches and the line-local maps still are.
     gc_was_enabled: bool = gc.isenabled()
     gc.disable()
 
@@ -464,49 +464,47 @@ def parseHits(
                 if words[0] != last_query_bytes:
                     if last_query_bytes is not None:
                         prot_ids.append(last_query_bytes.decode('ascii'))
-                        row_offsets.append(len(pdb_code_column))
+                        row_offsets.append(len(target_code_column))
                         cur_rows.clear()
                     last_query_bytes = words[0]
 
                 # A target in the clustered search DBs names several chains, comma
-                # separated. Chains belonging to the same PDB entry on one line collapse
-                # into a single entry, keyed by the first chain seen -- so only one chain
-                # per complex goes on to be aligned.
-                line_hits: dict[int, bytes] = {}
+                # separated ('1A04-1:A,1A04-1:B,1A04-2:C'). Chains belonging to the same
+                # structure - one assembly, or one model - on one line collapse into a
+                # single entry, keyed by the first chain seen, so only one chain per
+                # complex goes on to be aligned. Every assembly of an entry is a
+                # structure of its own and keeps its own entry.
+                line_hits: dict[int, int] = {}
 
                 for hit in words[1].split(b','):
-                    pdb_bytes, _, chain_bytes = hit.rpartition(b'-')
-
-                    pdb_code = pdb_code_cache.get(pdb_bytes)
-                    if pdb_code is None:
-                        pdb = pdb_bytes.decode('ascii')
+                    target_code = target_code_cache.get(hit)
+                    if target_code is None:
+                        structure_bytes, separator, chain_bytes = hit.partition(b':')
+                        if not separator or not structure_bytes or not chain_bytes:
+                            n_bad_targets += 1
+                            continue
+                        target_id = hit.decode('ascii')
                         if id_add is not None:
-                            pdb = f'{id_add}{pdb}'
-                        pdb_code = len(pdb_table)
-                        pdb_table.append(pdb)
-                        pdb_code_cache[pdb_bytes] = pdb_code
+                            target_id = f'{id_add}{target_id}'
+                        target_code = len(target_table)
+                        target_table.append(target_id)
+                        target_code_cache[hit] = target_code
 
-                    if pdb_code not in line_hits:
-                        line_hits[pdb_code] = chain_bytes
+                        structure_code = structure_code_cache.get(structure_bytes)
+                        if structure_code is None:
+                            structure_code = len(structure_code_cache)
+                            structure_code_cache[structure_bytes] = structure_code
+                        structure_of_target.append(structure_code)
 
-                for pdb_code, chain_bytes in line_hits.items():
+                    structure_code = structure_of_target[target_code]
+                    if structure_code not in line_hits:
+                        line_hits[structure_code] = target_code
 
-                    # Chain names longer than a single character are not handled
-                    # downstream, and the column holds the chain as its one ASCII byte.
-                    # This used to be tested against the loop variable left over from the
-                    # hit loop above, so a single long chain name discarded every hit on
-                    # the line instead of just its own.
-                    if len(chain_bytes) != 1:
-                        continue
-
-                    chain_byte: int = chain_bytes[0]
-                    entry_key = (pdb_code, chain_byte)
-
-                    row = cur_rows.get(entry_key)
+                for target_code in line_hits.values():
+                    row = cur_rows.get(target_code)
                     if row is None:
-                        cur_rows[entry_key] = len(pdb_code_column)
-                        pdb_code_column.append(pdb_code)
-                        chain_column.append(chain_byte)
+                        cur_rows[target_code] = len(target_code_column)
+                        target_code_column.append(target_code)
                         target_len_column.append(target_len)
                         aln_length_column.append(aln_length)
                     elif aln_length > aln_length_column[row]:
@@ -518,17 +516,17 @@ def parseHits(
 
         if last_query_bytes is not None:
             prot_ids.append(last_query_bytes.decode('ascii'))
-            row_offsets.append(len(pdb_code_column))
+            row_offsets.append(len(target_code_column))
 
     finally:
         if gc_was_enabled:
             gc.enable()
 
-    n_entries: int = len(pdb_code_column)
+    n_entries: int = len(target_code_column)
 
     t2 = time.time()
 
-    pdb_blob, pdb_offsets = build_sequence_store(pdb_table)
+    target_blob, target_offsets = build_sequence_store(target_table)
     prot_blob, prot_offsets = build_sequence_store(prot_ids)
 
     # np.frombuffer wraps each array's own buffer - no copy, and the array stays alive
@@ -538,10 +536,9 @@ def parseHits(
         prot_blob = prot_blob,
         prot_offsets = prot_offsets,
         row_offsets = np.frombuffer(row_offsets, dtype = np.int64),
-        pdb_blob = pdb_blob,
-        pdb_offsets = pdb_offsets,
-        pdb_codes = np.frombuffer(pdb_code_column, dtype = np.int32),
-        chains = np.frombuffer(chain_column, dtype = np.uint8),
+        target_blob = target_blob,
+        target_offsets = target_offsets,
+        target_codes = np.frombuffer(target_code_column, dtype = np.int32),
         target_len = np.frombuffer(target_len_column, dtype = np.int32),
         aln_length = np.frombuffer(aln_length_column, dtype = np.int32),
     )
@@ -555,7 +552,7 @@ def parseHits(
     # usual, there are none.
     store, _ = _resolve_prot_collisions(store, prot_ids)
 
-    return store, [t1 - t0, t2 - t1, n_lines, n_entries]
+    return store, [t1 - t0, t2 - t1, n_lines, n_entries, n_bad_targets]
 
 
 # Below this size, splitting into chunks just adds ray scheduling/serialisation
@@ -659,11 +656,12 @@ def merge_parsed_chunks(
     """
     total_n_lines = 0
     total_n_entries = 0
+    total_n_bad_targets = 0
     max_parse_t = 0.0
     total_open_t = 0.0
 
     # This merge is serial in the main process. Unlike the version that walked every
-    # hit it no longer builds python containers per hit at all, but the pdb table
+    # hit it no longer builds python containers per hit at all, but the target table
     # remapping and the collision bookkeeping still allocate while the driver holds a
     # very large live heap, and every gen-2 collection walks that heap and reclaims
     # nothing. Same reasoning as the guard in parseHits itself.
@@ -677,11 +675,12 @@ def merge_parsed_chunks(
         for chunk_store, chunk_times in chunk_results:
             stores.append(chunk_store)
 
-            open_t, parse_t, n_lines, n_entries = chunk_times
+            open_t, parse_t, n_lines, n_entries, n_bad_targets = chunk_times
             total_open_t += open_t
             max_parse_t = max(max_parse_t, parse_t)
             total_n_lines += n_lines
             total_n_entries += n_entries
+            total_n_bad_targets += n_bad_targets
 
         combined = concat_stores(stores)
         del stores
@@ -707,7 +706,7 @@ def merge_parsed_chunks(
             f'{combined.n_prots=:_} distinct, {combined.n_hits=:_} hits'
         )
 
-    return combined, [total_open_t, max_parse_t, total_n_lines, total_n_entries]
+    return combined, [total_open_t, max_parse_t, total_n_lines, total_n_entries, total_n_bad_targets]
 
 
 def parseHits_parallel(
@@ -756,6 +755,123 @@ def parseHits_parallel(
     return combined, times
 
 
+def filter_store(store: HitStore, keep: dict[str, set[str]]) -> HitStore:
+    """The store with only the rows whose target id is in keep[protein id]; proteins left without
+    rows are dropped. The target table stays whole: entries no row uses are harmless."""
+    prot_ids = decode_prot_ids(store)
+    target_table = decode_target_table(store)
+    row_offsets = store.row_offsets.tolist()
+    kept_rows: list[int] = []
+    kept_prot_ids: list[str] = []
+    new_offsets = [0]
+    for prot_index, prot_id in enumerate(prot_ids):
+        allowed = keep.get(prot_id)
+        if not allowed:
+            continue
+        rows = [row for row in range(row_offsets[prot_index], row_offsets[prot_index + 1])
+                if target_table[store.target_codes[row]] in allowed]
+        if not rows:
+            continue
+        kept_rows.extend(rows)
+        kept_prot_ids.append(prot_id)
+        new_offsets.append(len(kept_rows))
+    index = np.array(kept_rows, dtype = np.int64)
+    prot_blob, prot_offsets = build_sequence_store(kept_prot_ids)
+    return HitStore(
+        prot_blob = prot_blob,
+        prot_offsets = prot_offsets,
+        row_offsets = np.array(new_offsets, dtype = np.int64),
+        target_blob = store.target_blob,
+        target_offsets = store.target_offsets,
+        target_codes = store.target_codes[index],
+        target_len = store.target_len[index],
+        aln_length = store.aln_length[index],
+    )
+
+
+def reduce_model_hits(config: Config, temp_outfile: str, store: HitStore, id_add: str | None,
+                      mmseqs_tmp_folder: str) -> HitStore:
+    """The hits of an AlphaFold search DB reduced to one per sequence cluster and protein.
+
+    The targets of the outfile (written with bits and tseq) are clustered at
+    expansion_afdb_cluster_min_seq_id / _coverage, the same redundancy thresholds as the hit
+    expansion uses; every protein keeps its best hit (bit score) of each cluster, so its best hit
+    overall always stays. Only the (protein, target) pairs parseHits kept are considered; target ids
+    are built as parseHits builds them (first chain per structure of a line, id_add prepended).
+    """
+    from structman.lib.foldseek import binary, expansion
+
+    t0 = time.time()
+    target_table = decode_target_table(store)
+    in_store: dict[str, set[str]] = {}
+    row_offsets = store.row_offsets.tolist()
+    for prot_index, prot_id in enumerate(decode_prot_ids(store)):
+        in_store[prot_id] = {target_table[code] for code in store.target_codes[row_offsets[prot_index]:row_offsets[prot_index + 1]].tolist()}
+
+    hits_of: dict[str, list[tuple[float, int, str]]] = {}
+    sequences: dict[str, str] = {}
+    n_line = 0
+    with open(temp_outfile) as f:
+        for line in f:
+            words = line.split()
+            if len(words) < 8:
+                continue
+            n_line += 1
+            prot_id = words[0]
+            allowed = in_store.get(prot_id)
+            if not allowed:
+                continue
+            bits = float(words[6])
+            seen_structures = set()
+            for hit in words[1].split(','):
+                structure, _, chain = hit.partition(':')
+                if not chain or structure in seen_structures:
+                    continue
+                seen_structures.add(structure)
+                target_id = f'{id_add}{hit}' if id_add is not None else hit
+                if target_id not in allowed:
+                    continue
+                hits_of.setdefault(prot_id, []).append((-bits, n_line, target_id))
+                sequences.setdefault(target_id, words[7])
+
+    names = {target_id: str(nr) for nr, target_id in enumerate(sequences)}
+    work_folder = f'{mmseqs_tmp_folder}/reduce_{randomString()}'
+    os.makedirs(work_folder, exist_ok = True)
+    try:
+        representative_of = expansion.mmseqs_cluster(
+            config, [(names[target_id], sequence) for target_id, sequence in sequences.items()], work_folder, 'afdb_search',
+            config.expansion_afdb_cluster_min_seq_id, config.expansion_afdb_cluster_coverage)
+    except binary.FoldseekError as err:
+        config.errorlog.add_warning(f'AFDB search hits not reduced for redundancy: {err}')
+        return store
+    finally:
+        shutil.rmtree(work_folder, ignore_errors = True)
+
+    keep: dict[str, set[str]] = {}
+    for prot_id, hits in hits_of.items():
+        taken_clusters: set[str] = set()
+        kept: set[str] = set()
+        for _, _, target_id in sorted(hits):
+            cluster = representative_of.get(names[target_id], names[target_id])
+            if cluster in taken_clusters:
+                continue
+            taken_clusters.add(cluster)
+            kept.add(target_id)
+        keep[prot_id] = kept
+    # A pair without sequence in the outfile (not expected) is kept rather than lost.
+    for prot_id, allowed in in_store.items():
+        listed = {target_id for _, _, target_id in hits_of.get(prot_id, [])}
+        keep.setdefault(prot_id, set()).update(allowed - listed)
+
+    reduced = filter_store(store, keep)
+    if config.verbosity >= 2:
+        config.logger.info(
+            f'MMseqs2 AFDB redundancy reduction: {store.n_hits} hits -> {reduced.n_hits} '
+            f'({len(set(representative_of.values()))} clusters of {len(sequences)} models), most hits of a protein '
+            f'{max((len(kept) for kept in keep.values()), default = 0)} ({time.time() - t0:.1f}s)')
+    return reduced
+
+
 def apply_mmseqs(
         mmseqs_tmp_folder,
         mmseqs2_path,
@@ -766,6 +882,7 @@ def apply_mmseqs(
         number_of_returned_hits = '999999',
         sensitivity = 7.5,
         id_add = None,
+        reduce_redundancy = False,
         ):
 
     if small_proteins is None:
@@ -778,6 +895,9 @@ def apply_mmseqs(
         config.logger.info(f'\nApply MMseqs2: {mmseqs2_path}, easy-search, {temp_fasta=}, {search_db=}, {temp_outfile=}, {mmseqs_tmp_folder=} {number_of_returned_hits=}\n')
 
     out_format_str = 'query,target,fident,alnlen,tlen,qcov'
+    if reduce_redundancy:
+        # For reduce_model_hits; parseHits reads only the leading columns.
+        out_format_str += ',bits,tseq'
 
     debug_store = False
 
@@ -831,13 +951,24 @@ def apply_mmseqs(
 
     store, parse_times = parseHits_parallel(temp_outfile, config.option_seq_thresh, small_proteins, id_add, config, min_seq_id = 100.0 * min_seq_id)
 
+    open_t, parse_t, n_lines, n_entries, n_bad_targets = parse_times
+
+    if n_bad_targets > 0:
+        config.errorlog.add_error(
+            f'{n_bad_targets:_} targets of the search DB {search_db} are not <structure id>:<chain> ids '
+            f'and were skipped. Is this a search DB of the PDB format pipeline? Rebuild it with '
+            f'"structman update search_db" (PDB) or "structman update model_dbs" (models).'
+        )
+
     if config.verbosity >= 2:
         t2 = time.time()
-        open_t, parse_t, n_lines, n_entries = parse_times
-        config.logger.info(f'apply_mmseqs part 1.2: {t2-t1}, {open_t=} {parse_t=} {n_lines=:_} {n_entries=:_} {min_seq_id=}')
+        config.logger.info(f'apply_mmseqs part 1.2: {t2-t1}, {open_t=} {parse_t=} {n_lines=:_} {n_entries=:_} {n_bad_targets=:_} {min_seq_id=}')
 
     if config.verbosity >= 3:
         config.logger.info(f'MMseqs2 results parsed: size of hit map: {store.n_prots} proteins, {store.n_hits} hits')
+
+    if reduce_redundancy and store.n_hits > 0:
+        store = reduce_model_hits(config, temp_outfile, store, id_add, mmseqs_tmp_folder)
 
     os.remove(temp_outfile)
 
@@ -854,6 +985,117 @@ def wipe_folder(config, folder_path):
                 except:
                     if config.verbosity >= 6:
                         config.errorlog.add_warning('Tmp folder wipe failed for: %s' % subfolder_path)
+
+
+MAX_SENSITIVITY: float = 7.5
+
+
+class SearchDb(NamedTuple):
+    path: str
+    # mmseqs --max-seqs; None for every hit
+    number_of_returned_hits: str | None
+    is_model_db: bool
+    # One search per value, each only for the proteins the ones before did not hit.
+    sensitivities: tuple[float, ...]
+    # Prepended to every target id the search returns.
+    id_add: str | None
+    # Reduce the hits to one per sequence cluster and protein (reduce_model_hits).
+    reduce_redundancy: bool = False
+
+
+# The model search DBs of structman.scripts.createModelDbs, in search order:
+# (resource, number_of_returned_hits, sensitivities, id_add). The AlphaFold monomers and homodimers
+# return up to config.afdb_search_max_hits hits, reduced for redundancy (REDUCED_MODEL_DBS).
+MODEL_SEARCH_DBS: tuple[tuple[str, str | None, tuple[float, ...], str | None], ...] = (
+    ('afdb', None, (MAX_SENSITIVITY,), None),
+    ('complex_models', None, (MAX_SENSITIVITY,), None),
+    ('afdb_hetero', None, (MAX_SENSITIVITY,), 'afdb_hetero_'),
+    ('afdb_homo', None, (MAX_SENSITIVITY,), 'afdb_homo_'),
+)
+REDUCED_MODEL_DBS = frozenset(('afdb', 'afdb_homo'))
+
+
+def model_resource_configured(config: Config, resource: str) -> bool:
+    """Whether the config names the store a model resource's hits are read back from."""
+    if resource == 'complex_models':
+        return bool(config.complex_model_db_path)
+    if resource == 'afdb' and afdb_online.enabled(config):
+        return True
+    # The mmCIF SQL database: <resource>_mmcif, or the legacy name + '_mmcif', the same
+    # rule createModelDbs._sql_target builds it by.
+    return bool(getattr(config, f'{resource}_mmcif', None) or getattr(config, resource, None))
+
+
+def search_databases(config: Config) -> list[SearchDb]:
+    """The search DBs of a run, in search order.
+
+    All of them sit in the folder of config.mmseqs2_db_path, under the names their
+    builders give them (createPdbAssemblyDb, createModelDbs), so it does not matter
+    whether mmseqs2_db_path still names the PDB format pipeline's pdbba DB or already
+    the assembly DB. The PDB assembly DB is required: when it is missing, it is installed from the
+    data release (scripts/dataRelease.py, without index). A model DB is searched when its resource
+    is configured and its search DB has been built.
+    """
+    # Imported here: createModelDbs pulls in msgpack and zstandard at import time.
+    from structman.scripts import createModelDbs
+
+    folder, _, pdb_db = createPdbAssemblyDb.search_db_paths(config.mmseqs2_db_path)
+    if not os.path.isfile(pdb_db):
+        from structman.scripts import dataRelease
+        if getattr(config, 'verbosity', 0) >= 1:
+            config.logger.info(f'The PDB assembly search DB {pdb_db} does not exist, installing it from the data release')
+        try:
+            dataRelease.install(config, ['pdb'], index = False)
+        except (dataRelease.DataReleaseError, OSError) as err:
+            raise FileNotFoundError(
+                f'The PDB assembly search DB {pdb_db} does not exist and could not be installed from the data release ({err}). '
+                f'Download it with "structman update fetch_data", or build it from a local PDB mirror with "structman update search_db".'
+            ) from err
+
+    search_dbs: list[SearchDb] = [SearchDb(pdb_db, None, False, (MAX_SENSITIVITY,), None)]
+
+    if config.custom_db_path:
+        # Built and indexed by search itself, see there.
+        search_dbs.append(SearchDb(f'{config.custom_db_path}/custom_db/structman_custom_db', None, True, (MAX_SENSITIVITY,), None))
+
+    for resource, number_of_returned_hits, sensitivities, id_add in MODEL_SEARCH_DBS:
+        if not model_resource_configured(config, resource):
+            continue
+        path = os.path.join(folder, f'{createModelDbs.SEARCH_DB_NAMES[resource]}_mmseqs2{createPdbAssemblyDb.SEARCH_DB_SUFFIX}')
+        if not os.path.isfile(path):
+            continue
+        if resource in REDUCED_MODEL_DBS:
+            search_dbs.append(SearchDb(path, str(getattr(config, 'afdb_search_max_hits', 100)), True, sensitivities, id_add,
+                                       reduce_redundancy = True))
+        else:
+            search_dbs.append(SearchDb(path, number_of_returned_hits, True, sensitivities, id_add))
+
+    return search_dbs
+
+
+def own_af_model_search_db(proteins: Proteins, search_dbs: list[SearchDb], config: Config) -> str | None:
+    """A FASTA of the input proteins' own AlphaFold models, to be searched like a DB, when the
+    models come from the AlphaFold DB API (afdb_online) and no AlphaFold search DB was downloaded;
+    None otherwise or when none of the proteins has a model."""
+    from structman.scripts import createModelDbs
+
+    if not afdb_online.enabled(config):
+        return None
+    folder = os.path.dirname(os.path.abspath(config.mmseqs2_db_path))
+    afdb_search_db = os.path.join(folder, f'{createModelDbs.SEARCH_DB_NAMES["afdb"]}_mmseqs2{createPdbAssemblyDb.SEARCH_DB_SUFFIX}')
+    if any(search_db.path == afdb_search_db for search_db in search_dbs):
+        return None
+
+    accessions = set()
+    for prot_id in proteins.get_protein_ids():
+        protein = proteins[prot_id]
+        if not protein.stored and protein.u_ac:
+            accessions.add(protein.u_ac)
+    path = f'{config.tmp_folder}/own_af_models_{randomString()}.fasta'
+    n_models = afdb_online.own_model_fasta(accessions, path, config)
+    if config.verbosity >= 2:
+        config.logger.info(f'Own AlphaFold models from the AlphaFold DB: {n_models} of {len(accessions)} accessions')
+    return path if n_models > 0 else None
 
 
 # called by serializePipeline
@@ -882,51 +1124,6 @@ def search(proteins: Proteins, config: Config) -> list[tuple[HitStore, bool]] | 
         p = subprocess.Popen(cmds, cwd=mmseqs_custom_db_path)
         p.wait()
 
-    max_sensi = 7.5
-
-    search_dbs = [config.mmseqs2_db_path]
-    numbers_of_returned_hits = [None]
-    is_model_dbs = [False]
-    sensitivities = [(max_sensi,)]
-    id_adds = [None]
-
-    # checks if custom db path is provided in config file
-    if (config.custom_db_path is not None) and (config.custom_db_path != ''):
-        search_dbs.append(f"{mmseqs_custom_db_path}/structman_custom_db")
-        numbers_of_returned_hits.append(None)
-        is_model_dbs.append(True)
-        sensitivities.append((max_sensi,))
-        id_adds.append(None)
-
-    if config.model_db_active:
-        search_dbs.append(config.mmseqs2_model_db_path)
-        numbers_of_returned_hits.append('1')
-        is_model_dbs.append(True)
-        sensitivities.append((1.0, max_sensi))
-        id_adds.append(None)
-
-    if (config.mmseqs2_complex_model_db_path is not None) and (config.mmseqs2_complex_model_db_path != ''):
-        search_dbs.append(config.mmseqs2_complex_model_db_path)
-        numbers_of_returned_hits.append(None)
-        is_model_dbs.append(True)
-        sensitivities.append((max_sensi,))
-        id_adds.append(None)
-
-    if (config.afdb_hetero_mmseqs_path is not None) and (config.afdb_hetero_mmseqs_path != ''):
-        search_dbs.append(config.afdb_hetero_mmseqs_path)
-        numbers_of_returned_hits.append(None)
-        is_model_dbs.append(True)
-        sensitivities.append((max_sensi,))
-        id_adds.append('afdb_hetero_')
-
-    if (config.afdb_homo_mmseqs_path is not None) and (config.afdb_homo_mmseqs_path != ''):
-        search_dbs.append(config.afdb_homo_mmseqs_path)
-        numbers_of_returned_hits.append('1')
-        is_model_dbs.append(True)
-        sensitivities.append((1.0, max_sensi))
-        id_adds.append('afdb_homo_')
-
-
     small_proteins: set[str] = set()
 
     u_acs = proteins.get_protein_ids()
@@ -953,26 +1150,41 @@ def search(proteins: Proteins, config: Config) -> list[tuple[HitStore, bool]] | 
             config.logger.info('No need for sequence similarity search, all proteins are stored already.')
         return None
 
+    # Only resolved once a search is actually needed, so a run whose proteins are all
+    # stored does not need the search DBs at all.
+    search_dbs: list[SearchDb] = search_databases(config)
+
+    own_model_fasta = own_af_model_search_db(proteins, search_dbs, config)
+    if own_model_fasta is not None:
+        # Where the AlphaFold DB would be: after the PDB (and the custom DB).
+        position = 2 if config.custom_db_path else 1
+        search_dbs.insert(position, SearchDb(own_model_fasta, None, True, (MAX_SENSITIVITY,), None))
+
+    if config.verbosity >= 2:
+        config.logger.info('MMseqs2 search DBs, in search order:\n' + '\n'.join(f'  {search_db.path}' for search_db in search_dbs))
+
     default_number_of_returned_hits = '999999'
 
     search_results: list[tuple[HitStore, bool]] = []
 
     t1 = time.time()
 
-    for pos, search_db in enumerate(search_dbs):
+    for search_db_spec in search_dbs:
 
-        if numbers_of_returned_hits[pos] is None:
+        search_db = search_db_spec.path
+
+        if search_db_spec.number_of_returned_hits is None:
             number_of_returned_hits = default_number_of_returned_hits
         else:
-            number_of_returned_hits = numbers_of_returned_hits[pos]
+            number_of_returned_hits = search_db_spec.number_of_returned_hits
 
-        is_model_db = is_model_dbs[pos]
+        is_model_db = search_db_spec.is_model_db
 
         internal_temp_fasta = temp_fasta
 
-        id_add = id_adds[pos]
+        id_add = search_db_spec.id_add
 
-        for sensi in sensitivities[pos]:
+        for sensi in search_db_spec.sensitivities:
             t10 = time.time()
 
             store: HitStore
@@ -980,7 +1192,7 @@ def search(proteins: Proteins, config: Config) -> list[tuple[HitStore, bool]] | 
             store, debug_store = apply_mmseqs(
                 mmseqs_tmp_folder, mmseqs2_path, internal_temp_fasta, search_db, config, 
                 small_proteins = small_proteins, number_of_returned_hits = number_of_returned_hits, 
-                sensitivity = sensi, id_add = id_add)
+                sensitivity = sensi, id_add = id_add, reduce_redundancy = search_db_spec.reduce_redundancy)
 
             t11 = time.time()
             if config.verbosity >= 2:
@@ -994,7 +1206,7 @@ def search(proteins: Proteins, config: Config) -> list[tuple[HitStore, bool]] | 
             self_hit_ids: list[str] = []
             self_hit_lens: list[int] = []
             for u_ac in small_proteins:
-                if u_ac.count(':') == 1 and u_ac not in hit_prot_ids:
+                if u_ac not in hit_prot_ids and mmcifParser.is_assembly_chain_id(u_ac):
                     # A chain mmseqs returned nothing for still gets its own structure.
                     self_hit_ids.append(u_ac)
                     self_hit_lens.append(len(proteins.get_sequence(u_ac)))
@@ -1040,6 +1252,8 @@ def search(proteins: Proteins, config: Config) -> list[tuple[HitStore, bool]] | 
 
     if (not debug_store) and not (config.verbosity >= 6):
         os.remove(temp_fasta)
+    if own_model_fasta is not None:
+        os.remove(own_model_fasta)
 
     t2 = time.time()
 

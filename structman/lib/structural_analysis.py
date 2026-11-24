@@ -309,10 +309,12 @@ class ComplexInfo:
     atom_count: int
 
 
-def complex_info(structure_id: str, config) -> ComplexInfo | None:
+def complex_info(structure_id: str, config, source: structure_source.MmcifSource | None = None) -> ComplexInfo | None:
+    """source: the structure's mmCIF when the caller fetched it already (mmcif_sources)."""
     from structman.lib.sdsc.sdsc_utils import boring
 
-    source = structure_source.mmcif_source(structure_id, config)
+    if source is None:
+        source = structure_source.mmcif_source(structure_id, config)
     if source is None:
         return None
     with source.open_lines() as lines:

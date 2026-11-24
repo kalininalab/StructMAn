@@ -18,11 +18,16 @@ the classification out of Structure_N.Simple_Class_Data. Residue_Data, the matri
 those classifications used to be recomputed from, is never selected. The query row's
 classification and the recommended residues are the per-position values of the
 classification table, handed over by classificationOutput (see position_annotation).
+
+Next to <protein>.tsv, <protein>.nr.tsv holds only the heads of the protein's redundancy
+clusters (lib/redundancy.py, Protein.Redundancy_Clusters) with a Cluster_Size column;
+proteins without stored clusters get none.
 """
 import os
 
-from structman.base_utils.config_class import Config
+from structman.base_utils.config_class import Config, output_name
 from structman.lib.database import database
+from structman.lib import redundancy, repairDB
 from structman.lib.database.database_core_functions import select
 from structman.lib.database.retrieval import get_alignment_data, get_structure_alignment_context
 from structman.lib.rin import SIMPLE_CLASS_CODE_OF_STRING, SIMPLE_CLASS_STRING_OF_CODE
@@ -43,7 +48,7 @@ def _safe_filename(protein_id: str) -> str:
     return safe if len(safe) > 0 else 'unnamed_protein'
 
 
-# The internal simple class codes (rin.SIMPLE_CLASS_CODE_OF_STRING) run from -4 to 7,
+# The internal simple class codes (rin.SIMPLE_CLASS_CODE_OF_STRING) run from -4 to 8,
 # with the locations negative. The file gets them renumbered from 0 in the same
 # order, so Surface, Buried, Core come first and the interaction types follow.
 # Internal code -1 (a None class, no location) has no string and gets no output code.
@@ -105,10 +110,11 @@ def position_annotation(simple_class: str | None, recommended_structure: str | N
 
 
 def _residue_number(seq_res_map, contig_index: int) -> str:
-    """The PDB residue number of a residue contig index, as a string.
+    """The residue id (author numbering) of a residue contig index, as a string.
 
-    seq_res_map entries are ints, or bytes when the residue number carries an
-    insertion code - see createTemplateFasta in globalAlignment.
+    seq_res_map is the chain's Parse_Data residue list: ints, or strings like '52A' when
+    the residue carries an insertion code. bytes are what the PDB format pipeline stored
+    for those and are still decoded.
     """
     res_nr = seq_res_map[contig_index]
     if isinstance(res_nr, bytes):
@@ -196,11 +202,14 @@ def write_alignment_matrix(
         sequence: str,
         alignments_for_protein: dict,
         structure_context: dict,
-        position_annotations: dict[int, tuple] | None = None) -> bool:
+        position_annotations: dict[int, tuple] | None = None,
+        cluster_sizes: dict[int, int] | None = None) -> bool:
     """Write one protein's matrix. False when it had nothing to report.
 
     position_annotations: {position number: position_annotation(...)} for the
     positions of this protein that the classification table reports.
+    cluster_sizes: {structure db id of a redundancy cluster head: number of its structures}
+    for the non-redundant matrix (.nr.tsv): only the heads, with a Cluster_Size column.
     """
     seq_length = len(sequence)
     if position_annotations is None:
@@ -218,6 +227,8 @@ def write_alignment_matrix(
     ranked_structures = []
     for structure_db_id, (sub_infos, coverage, seq_id) in alignments_for_protein.items():
         if structure_db_id not in structure_context:
+            continue
+        if cluster_sizes is not None and structure_db_id not in cluster_sizes:
             continue
         pdb_id, chain, seq_res_map, template_seq, _ = structure_context[structure_db_id]
         recommended_count = count_recommended_cells(
@@ -254,8 +265,15 @@ def write_alignment_matrix(
             f'# Cell format: AA{CELL_SEPARATOR}ResNr{CELL_SEPARATOR}SimpleClass{CELL_SEPARATOR}Recommended '
             f'(query: AA{CELL_SEPARATOR}SimpleClass; SimpleClass codes see first line, Recommended 1/0)\n'
         )
-        f.write('\t'.join(['Structure', 'Seq_Id', 'Coverage'] + positions) + '\n')
-        f.write('\t'.join(['<query>', NULL_SYMBOL, NULL_SYMBOL] + query_cells) + '\n')
+        cluster_columns = []
+        if cluster_sizes is not None:
+            f.write(
+                '# Non-redundant: one row per redundancy cluster (same sequence cluster and interaction '
+                'context), its head; Cluster_Size counts its structures. A position aggregates the best '
+                'member covering it, so its recommended residue can lie in a member not listed here.\n')
+            cluster_columns = ['Cluster_Size']
+        f.write('\t'.join(['Structure', 'Seq_Id', 'Coverage'] + cluster_columns + positions) + '\n')
+        f.write('\t'.join(['<query>', NULL_SYMBOL, NULL_SYMBOL] + [NULL_SYMBOL] * len(cluster_columns) + query_cells) + '\n')
 
         for structure_db_id, sub_infos, coverage, seq_id, _ in ranked_structures:
             pdb_id, chain, seq_res_map, template_seq, simple_class_codes = structure_context[structure_db_id]
@@ -267,23 +285,21 @@ def write_alignment_matrix(
             seq_id_str = NULL_SYMBOL if seq_id is None else f'{seq_id:.3f}'
             coverage_str = NULL_SYMBOL if coverage is None else f'{coverage:.3f}'
 
-            f.write('\t'.join([f'{pdb_id}:{chain}', seq_id_str, coverage_str] + cells) + '\n')
+            cluster_cells = [] if cluster_sizes is None else [str(cluster_sizes[structure_db_id])]
+            f.write('\t'.join([f'{pdb_id}:{chain}', seq_id_str, coverage_str] + cluster_cells + cells) + '\n')
 
     return True
 
 
-def collect_position_annotations(config: Config, session_id) -> dict[int, dict[int, tuple]]:
-    """{prot_db_id: {position number: position_annotation(...)}} for a session.
+def annotations_from_rows(position_rows) -> dict[int, dict[int, tuple]]:
+    """{prot_db_id: {position number: position_annotation(...)}} from getPositions rows.
 
-    Only the fallback for when classificationOutput did not run: it unpacks the
-    same Position_Data the classification table is written from, with the same
-    skip on an unpack failure, so both paths agree with the table.
+    Only for when the classification table is not written, which collects the same values while
+    it writes the rows: it unpacks the same Position_Data, with the same skip on an unpack
+    failure, so both paths agree with the table.
     """
-    results = select(config, ['Position'], 'RS_Position_Session', equals_rows={'Session': session_id})
-    position_list, _ = database.getPositions([row[0] for row in results], config)
-
     position_annotations: dict[int, dict[int, tuple]] = {}
-    for row in position_list:
+    for row in position_rows:
         position_number = row[1]
         prot_db_id = row[2]
         recommended_structure = row[5]
@@ -293,8 +309,7 @@ def collect_position_annotations(config: Config, session_id) -> dict[int, dict[i
             simple_class = None
         else:
             try:
-                packed_mappings, _ = base_utils.unpack(packed_pos_data)
-                mappings = base_utils.unpack(packed_mappings)
+                mappings = base_utils.unpack(packed_pos_data)
             except Exception:
                 continue
             if mappings is None:
@@ -307,13 +322,54 @@ def collect_position_annotations(config: Config, session_id) -> dict[int, dict[i
     return position_annotations
 
 
-def create_alignment_matrices(
+def write_protein_matrices(
         config: Config,
-        session_id,
-        outfolder: str,
-        position_annotations: dict[int, dict[int, tuple]] | None = None) -> None:
-    """position_annotations: what classificationOutput collected for the session,
-    or None to collect it here."""
+        alignment_folder: str,
+        protein_entry: tuple,
+        alignments_for_protein: dict | None,
+        structure_context: dict,
+        position_annotations: dict[int, tuple] | None,
+        clusters: dict[int, int] | None) -> tuple[int, int, int]:
+    """<protein>.tsv and, with stored redundancy clusters, <protein>.nr.tsv of one protein
+    (a getProteinDict entry with its sequence). Returns (written, written non-redundant, skipped)."""
+    if alignments_for_protein is None:
+        return 0, 0, 1
+
+    primary_protein_id = protein_entry[0]
+    input_id = protein_entry[6]
+    sequence = protein_entry[9]
+
+    if sequence is None or len(sequence) == 0:
+        config.errorlog.add_warning(
+            f'create_alignment_matrices: no sequence stored for {primary_protein_id}, skipped'
+        )
+        return 0, 0, 1
+
+    outfile = os.path.join(alignment_folder, f'{_safe_filename(primary_protein_id)}.tsv')
+    if not write_alignment_matrix(
+            outfile, primary_protein_id, input_id, sequence, alignments_for_protein, structure_context,
+            position_annotations=position_annotations):
+        return 0, 0, 1
+
+    cluster_sizes = redundancy_cluster_sizes(clusters)
+    written_nr = 0
+    if cluster_sizes is not None and write_alignment_matrix(
+            os.path.join(alignment_folder, f'{_safe_filename(primary_protein_id)}.nr.tsv'),
+            primary_protein_id, input_id, sequence, alignments_for_protein, structure_context,
+            position_annotations=position_annotations, cluster_sizes=cluster_sizes):
+        written_nr = 1
+    return 1, written_nr, 0
+
+
+def alignment_folder_of(config: Config, outfolder: str) -> str:
+    return os.path.join(outfolder, output_name('alignments', config.search_mode))
+
+
+def create_alignment_matrices(config: Config, session_id, outfolder: str) -> None:
+    """The matrices alone, when the classification output (which writes them alongside its
+    tables, see protein_outputs) does not run."""
+    from structman.lib.output import protein_outputs
+
     results = select(config, ['Protein'], 'RS_Protein_Session', equals_rows={'Session': session_id})
     prot_db_ids = [row[0] for row in results]
 
@@ -325,55 +381,40 @@ def create_alignment_matrices(
     # A set, not the list: getProteinDict tests `prot_id in prot_id_list` per row.
     protein_dict, _ = database.getProteinDict(set(prot_db_ids), session_id, config, includeSequence=True)
 
-    prot_structure_alignment_map = get_alignment_data(config, prot_db_ids)
+    results = select(config, ['Position'], 'RS_Position_Session', equals_rows={'Session': session_id})
+    protein_of_position = protein_outputs.proteins_of_positions(config, [row[0] for row in results])
 
-    structure_db_ids = set()
-    for alignments_for_protein in prot_structure_alignment_map.values():
-        structure_db_ids.update(alignments_for_protein.keys())
+    protein_outputs.write_protein_outputs(
+        config, outfolder, None, protein_of_position, protein_dict, prot_db_ids=prot_db_ids,
+        tables=False, matrices=True)
 
-    structure_context = get_structure_alignment_context(config, structure_db_ids)
 
-    if position_annotations is None:
-        position_annotations = collect_position_annotations(config, session_id)
+def redundancy_cluster_sizes(clusters: dict[int, int] | None) -> dict[int, int] | None:
+    """{head structure db id: number of structures in its cluster} from a protein's
+    {structure db id: head structure db id} (redundancy.unpack_clusters)."""
+    if clusters is None:
+        return None
+    sizes: dict[int, int] = {}
+    for head in clusters.values():
+        sizes[head] = sizes.get(head, 0) + 1
+    return sizes
 
-    alignment_folder = os.path.join(outfolder, 'alignments')
-    os.makedirs(alignment_folder, exist_ok=True)
 
-    written = 0
-    skipped = 0
-
-    for prot_db_id in prot_db_ids:
-        if prot_db_id not in prot_structure_alignment_map:
-            skipped += 1
+def collect_redundancy_clusters(config: Config, prot_db_ids: list[int],
+                                check_column: bool = True) -> dict[int, dict[int, int]]:
+    """{prot_db_id: {structure db id: head structure db id}} of the proteins with stored clusters
+    (Protein.Redundancy_Clusters); empty when the database lacks the column. check_column False:
+    the caller knows the column exists."""
+    if check_column and not repairDB.has_redundancy_clusters_column(config):
+        return {}
+    clusters_of_protein = {}
+    for prot_db_id, blob in select(config, ['Protein_Id', 'Redundancy_Clusters'], 'Protein',
+                                   in_rows={'Protein_Id': prot_db_ids}):
+        try:
+            clusters = redundancy.unpack_clusters(blob)
+        except Exception as err:
+            config.errorlog.add_warning(f'Redundancy clusters of protein {prot_db_id} unreadable: {err}')
             continue
-        if prot_db_id not in protein_dict:
-            skipped += 1
-            continue
-
-        protein_entry = protein_dict[prot_db_id]
-        primary_protein_id = protein_entry[0]
-        input_id = protein_entry[6]
-        sequence = protein_entry[9]
-
-        if sequence is None or len(sequence) == 0:
-            config.errorlog.add_warning(
-                f'create_alignment_matrices: no sequence stored for {primary_protein_id}, skipped'
-            )
-            skipped += 1
-            continue
-
-        outfile = os.path.join(alignment_folder, f'{_safe_filename(primary_protein_id)}.tsv')
-
-        if write_alignment_matrix(
-                outfile, primary_protein_id, input_id, sequence,
-                prot_structure_alignment_map[prot_db_id], structure_context,
-                position_annotations=position_annotations.get(prot_db_id)):
-            written += 1
-        else:
-            skipped += 1
-
-    if config.verbosity >= 1:
-        config.logger.info(
-            f'create_alignment_matrices: wrote {written} alignment matrices to {alignment_folder} '
-            f'({skipped} proteins skipped)'
-        )
+        if clusters is not None:
+            clusters_of_protein[prot_db_id] = clusters
+    return clusters_of_protein

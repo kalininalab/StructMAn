@@ -11,12 +11,17 @@ import psutil
 import ray
 
 #from structman.lib import annovar
+from structman.lib import assembly_retrieval
 from structman.lib import globalAlignment
-from structman.lib import indel_analysis
+from structman.lib import mmcifParser
+from structman.lib import structural_analysis
+from structman.lib import structure_source
 from structman.lib import MMseqs2
 from structman.lib import pdbParser
 from structman.lib import templateFiltering
 from structman.lib import uniprot
+from structman.lib import repairDB
+from structman.lib import redundancy
 
 from structman.lib.sdsc import sdsc_utils
 from structman.lib.sdsc import position as position_package
@@ -30,7 +35,11 @@ from structman.lib.sdsc import interface as interface_package
 
 from structman.lib.database import database
 from structman.lib.database.insertion_lib import remote_insert_complexes
-from structman.lib.database.retrieval_2 import get_struct_base_infos, retrieve_stored_ligands, prepare_struct_base_info_store
+from structman.lib.database.retrieval_2 import get_struct_base_infos, retrieve_stored_ligands, prepare_struct_base_info_store, StructBaseInfo
+from structman.lib.foldseek import lolalign_stage
+from structman.lib.foldseek import stores as foldseek_stores
+from structman.lib.foldseek import expansion as foldseek_expansion
+from structman.lib.foldseek import binary as foldseek_binary
 from structman.base_utils.base_utils import (
     calculate_chunksizes,
     pack, unpack,
@@ -40,7 +49,7 @@ from structman.base_utils.base_utils import (
     is_seq_valid, reset_logger_for_remotes,
     build_ragged_int_store, ragged_row, build_sequence_store, sequence_from_store
     )
-from structman.base_utils.config_class import Config
+from structman.base_utils.config_class import Config, LEGACY_SEARCH_MODE
 from structman.base_utils.ray_utils import ray_init, ray_hack, deref, parallel_db_access, read_object_store_stats
 from structman.lib.lib_utils import process_mutations_str, generate_multi_mutation, extract_dedicated_tags, fetch_msa
 
@@ -298,7 +307,7 @@ def para_parse_pdb(config: Config, package: list[str], pdb_path: str) -> list[tu
         rss0 = psutil.Process().memory_info().rss / 1024**2
         config.logger.info(f'[para_parse_pdb] start: {len(package)} PDB chains, rss={rss0:.0f} MB, avail={psutil.virtual_memory().available / 1024**2:.0f} MB')
     try:
-        pdb_sequence_list: list[tuple[str, str, dict]] = pdbParser.getSequences(package, pdb_path, verbosity=config.verbosity)
+        pdb_sequence_list: list[tuple[str, str, dict]] = assembly_retrieval.get_sequences(package, config)
     except Exception as e:
         config.logger.error(f'[para_parse_pdb] EXCEPTION {type(e).__name__}: {e}')
         raise
@@ -363,10 +372,10 @@ def map_pdb_sequences_onto_positions(pdb_sequence_list, sequenceScanPDB, protein
             else:
                 session_less = False
 
-            # pdbParser.parsePDBSequence builds this as
-            # res_pos_map[res_nr] = len(res_pos_map) + 1, guarded by a used_res
-            # set, so it maps distinct residue ids onto exactly 1..len(seq) with
-            # no gaps, in ascending order. Walking it directly therefore visits
+            # assembly_retrieval.get_sequences (mmcifParser.select_protein_chains)
+            # builds this from the observed residues in sequence order, one per
+            # seq_id, so it maps distinct residue ids onto exactly 1..len(seq) with
+            # no gaps, in ascending order (as pdbParser.parsePDBSequence did). Walking it directly therefore visits
             # the same positions in the same order as enumerate(seq) did, without
             # first building the inverted backmap and without the per-residue
             # membership test that this invariant made unreachable.
@@ -717,7 +726,7 @@ def sequenceScan(
         # parallel_db_access is False for read_only and proc_n == 1, where ray is never
         # started - the serial branch below is the only one that may run there.
         if not parallel_db_access(config) or len(sequenceScanPDB) < config.proc_n:
-            pdb_sequence_list = pdbParser.getSequences(sequenceScanPDB.keys(), pdb_path, verbosity=config.verbosity)
+            pdb_sequence_list = assembly_retrieval.get_sequences(sequenceScanPDB.keys(), config)
         else:
             # Package size is capped by config.safe_task_chunksize (a RAM-based value, unaffected by a
             # user-supplied --chunksize) and packages are kept to at most config.proc_n in flight at once,
@@ -756,7 +765,7 @@ def sequenceScan(
 
         if config.verbosity >= 2:
             t_pdb_1 = time.time()
-            config.logger.info(f'Time for PDB file parsing (getSequences/para_parse_pdb): {t_pdb_1 - t_pdb_0}')
+            config.logger.info(f'Time for reading the PDB input sequences from the mmCIF assemblies: {t_pdb_1 - t_pdb_0}')
 
         map_pdb_sequences_onto_positions(pdb_sequence_list, sequenceScanPDB, proteins, removed_proteins)
 
@@ -1160,10 +1169,12 @@ def buildQueue(config: Config, filename: str, already_split: bool =False):
             if config.verbosity >= 1:
                 config.logger.info(f"Skipped input line:\n{line}\nReason: ID too short.\n")
             continue
-        elif (len(sp_id) == 6 and sp_id.count(':') == 1):
-            sp_id = f'{sp_id[:4].upper()}:{sp_id[-1]}'
-        elif (len(sp_id) == 4 and sp_id[0].isnumeric()):
-            sp_id = sp_id.upper()
+
+        # PDB inputs (1ABC, 1ABC-2, 1ABC:A, 1ABC-2:A) are filed under their normalised key until
+        # uniprot.IdMapping resolves them to assembly chains (assembly_retrieval).
+        pdb_input = assembly_retrieval.parse_pdb_input(sp_id)
+        if pdb_input is not None:
+            sp_id = assembly_retrieval.input_key(*pdb_input)
 
         tags = set()
 
@@ -1193,7 +1204,7 @@ def buildQueue(config: Config, filename: str, already_split: bool =False):
                     pos_set = pos_sets[sp_id]
                 else:
                     pos_set = None
-                if (not sp_id.count(':') == 1) or sp_id[0:5] == 'HGNC:':  # this means sp_id is not a pdb-id
+                if pdb_input is None or pdb_input[2] is None:  # not a PDB chain: positions are sequence positions
                     positions, multi_mutation, gene_id, protein_specific_tags, multi_mutation_tags, pos_set = process_mutations_str(config, mutation_str, tags, pos_set=pos_set)
 
                     multi_mutations.append((multi_mutation, multi_mutation_tags))
@@ -1201,12 +1212,11 @@ def buildQueue(config: Config, filename: str, already_split: bool =False):
                         prot_gene_map[sp_id] = gene_id
                     prot_tags_map[sp_id] = protein_specific_tags
 
-                else:  # this means sp_id is a pdb-id
-                    positions, multi_mutations, gene_id, protein_specific_tags, multi_mutation_tags, pos_set = process_mutations_str(config, mutation_str, tags, pos_set=pos_set, pdb_style=True)
+                else:  # a PDB chain: positions are author residue ids
+                    positions, multi_mutation, gene_id, protein_specific_tags, multi_mutation_tags, pos_set = process_mutations_str(config, mutation_str, tags, pos_set=pos_set, pdb_style=True)
                     multi_mutations.append((multi_mutation, multi_mutation_tags))
                     if gene_id is not None:
-                        pdb_chain_tuple = '%s:%s' % (sp_id[:4].upper(), sp_id[-1])  # enforce uppercase pdb-id
-                        prot_gene_map[pdb_chain_tuple] = gene_id
+                        prot_gene_map[sp_id] = gene_id
                     prot_tags_map[sp_id] = protein_specific_tags
                 pos_sets[sp_id] = pos_set
 
@@ -1216,7 +1226,11 @@ def buildQueue(config: Config, filename: str, already_split: bool =False):
             g = traceback.format_exc()
             config.errorlog.add_error("File Format Error: %s\n%s\n%s\n%s" % (line, str(e), str(f), str(g)))
 
-        if sp_id[2] == "_" or sp_id[-2] == '.':  # RefSeq Ids
+        if pdb_input is not None:
+            # Checked first: the extended ids (PDB_0000xxxx) would pass for UniProt ids below.
+            pdb_map = add_to_prot_map(pdb_map, sp_id, positions, multi_mutations, config)
+            pdbs_to_expand += 1
+        elif sp_id[2] == "_" or sp_id[-2] == '.':  # RefSeq Ids
             if sp_id[:2] == 'NP':
                 np_map = add_to_prot_map(np_map, sp_id, positions, multi_mutations, config)
             elif sp_id[:2] == 'NM':
@@ -1236,14 +1250,6 @@ def buildQueue(config: Config, filename: str, already_split: bool =False):
             elif sp_id[:5] == 'HGNC:':
                 hgnc_map = add_to_prot_map(hgnc_map, sp_id, positions, multi_mutations, config)
 
-            elif len(sp_id) == 6 and sp_id.count(':') == 1:
-                pdb_chain_tuple = '%s:%s' % (sp_id[:4].upper(), sp_id[-1])  # enforce uppercase pdb-id
-                pdb_map = add_to_prot_map(pdb_map, pdb_chain_tuple, positions, multi_mutations, config)
-
-            elif len(sp_id) == 4 and sp_id[0].isnumeric():
-                pdb_chain_tuple = f'{sp_id.upper()}:-'
-                pdb_map = add_to_prot_map(pdb_map, pdb_chain_tuple, positions, multi_mutations, config)
-                pdbs_to_expand += 1
             else:
                 u_acs.add(sp_id)
                 ac_map = add_to_prot_map(ac_map, sp_id, positions, multi_mutations, config)
@@ -1612,53 +1618,36 @@ def add_protein_infos(proteins: protein_package.Proteins, config: Config):
         config.logger.info(f"Time for add_protein_infos Part 2: {t2 - t1}")
 
 
-# Largest (pdb code x chain code) key space map_hits_to_structures builds dense lookup
-# tables for: a bool and an int32 entry per key, ~320 MB at the cap. The PDB store needs
-# ~200k pdb ids x ~60 chain letters; anything larger falls back to np.unique.
-DENSE_HIT_KEY_TABLE_CAP = 1 << 26
-
-
 def map_hits_to_structures(
         hit_store: MMseqs2.HitStore,
-        pdb_table: list[str],
+        target_table: list[str],
         proteins: protein_package.Proteins) -> np.ndarray:
     """Index into proteins.annotated_structures of every hit row of the store, int32.
 
-    Creates the Structure of every (pdb_id, chain) and the Complex of every pdb_id the
-    store names, if they do not exist yet, exactly as the per-hit object loop did. The
-    Python work is one step per distinct (pdb_id, chain) of the store, none per hit.
+    Creates the Structure of every (structure_id, chain) and the Complex of every
+    structure_id the store names, if they do not exist yet, exactly as the per-hit object
+    loop did. The Python work is one step per distinct target chain of the store, none
+    per hit.
     """
-    pdb_codes = hit_store.pdb_codes
-    chains = hit_store.chains
-    if len(pdb_codes) == 0:
+    target_codes = hit_store.target_codes
+    if len(target_codes) == 0:
         return np.empty(0, dtype=np.int32)
 
-    # Chain bytes compacted to the letters that occur, so the key space is
-    # n_pdb x n_chain_letters rather than n_pdb x 256.
-    chain_values = np.flatnonzero(np.bincount(chains, minlength=256))
-    chain_code = np.zeros(256, dtype=np.int64)
-    chain_code[chain_values] = np.arange(len(chain_values))
-    n_chain_codes = len(chain_values)
-    keys = pdb_codes.astype(np.int64) * n_chain_codes + chain_code[chains]
-
-    key_space = len(pdb_table) * n_chain_codes
-    if key_space <= DENSE_HIT_KEY_TABLE_CAP:
-        present = np.zeros(key_space, dtype=bool)
-        present[keys] = True
-        unique_keys = np.flatnonzero(present)
-        del present
-        slot_of_key = np.empty(key_space, dtype=np.int32)
-        slot_of_key[unique_keys] = np.arange(len(unique_keys), dtype=np.int32)
-        local_index = slot_of_key[keys]
-        del slot_of_key
-    else:
-        unique_keys, local_index = np.unique(keys, return_inverse=True)
-        local_index = local_index.reshape(-1)
-    del keys
+    # The target table holds the distinct target chains of one search, so it is bounded
+    # by the chain ids of the search DB: at a bool and an int32 entry per target, dense
+    # lookup tables always fit.
+    present = np.zeros(len(target_table), dtype=bool)
+    present[target_codes] = True
+    unique_codes = np.flatnonzero(present)
+    del present
+    slot_of_code = np.empty(len(target_table), dtype=np.int32)
+    slot_of_code[unique_codes] = np.arange(len(unique_codes), dtype=np.int32)
+    local_index = slot_of_code[target_codes]
+    del slot_of_code
 
     # The hit's target_len is mmseqs' length of the target sequence, so every row of one
-    # (pdb_id, chain) carries the same value and any of them will do.
-    lengths_of_key = np.empty(len(unique_keys), dtype=np.int32)
+    # target chain carries the same value and any of them will do.
+    lengths_of_key = np.empty(len(unique_codes), dtype=np.int32)
     lengths_of_key[local_index] = hit_store.target_len
 
     registry = proteins.annotated_structures
@@ -1666,10 +1655,8 @@ def map_hits_to_structures(
     all_structures = proteins.structures
     all_complexes_map = proteins.complexes
 
-    key_pdb_codes = (unique_keys // n_chain_codes).tolist()
-    key_chains = [chr(c) for c in chain_values[unique_keys % n_chain_codes].tolist()]
     key_lengths = lengths_of_key.tolist()
-    local_to_global = np.empty(len(unique_keys), dtype=np.int32)
+    local_to_global = np.empty(len(unique_codes), dtype=np.int32)
 
     # Structure and Complex carry GC tracked containers, and a whole-PDB store creates
     # ~500k of each. Nothing here forms reference cycles; see the gc.freeze in
@@ -1677,27 +1664,29 @@ def map_hits_to_structures(
     gc_was_enabled: bool = gc.isenabled()
     gc.disable()
     try:
-        last_pdb_code = -1
-        pdb_id = None
+        last_structure_id = None
         known_chains = None
-        # Keys are sorted, so the chains of one pdb are adjacent.
-        for j, pdb_code in enumerate(key_pdb_codes):
-            if pdb_code != last_pdb_code:
-                last_pdb_code = pdb_code
-                pdb_id = pdb_table[pdb_code]
-                known_chains = all_structures.get(pdb_id)
-                if pdb_id not in all_complexes_map:
-                    all_complexes_map[pdb_id] = complex_package.Complex(pdb_id, None)
+        for j, target_code in enumerate(unique_codes.tolist()):
+            # '1A04-2:B', 'AF-P12345-F1:A', 'afdb_homo_<id>:A' - parseHits only lets
+            # targets with a ':' into the table.
+            structure_id, chain = mmcifParser.split_chain_id(target_table[target_code])
 
-            chain = key_chains[j]
+            # The chains of one structure mostly come in a row (one target line names
+            # them together), so the lookups only run when the structure changes.
+            if structure_id != last_structure_id:
+                last_structure_id = structure_id
+                known_chains = all_structures.get(structure_id)
+                if structure_id not in all_complexes_map:
+                    all_complexes_map[structure_id] = complex_package.Complex(structure_id, None)
+
             if known_chains is None or chain not in known_chains:
-                struct = structure_package.Structure(pdb_id, chain, seq_len = key_lengths[j])
+                struct = structure_package.Structure(structure_id, chain, seq_len = key_lengths[j])
                 if known_chains is None:
                     known_chains = {}
-                    all_structures[pdb_id] = known_chains
+                    all_structures[structure_id] = known_chains
                 known_chains[chain] = struct
 
-            key = (pdb_id, chain)
+            key = (structure_id, chain)
             global_index = registry_index.get(key)
             if global_index is None:
                 global_index = len(registry)
@@ -1779,10 +1768,10 @@ def autoTemplateSelection(config: Config, proteins: protein_package.Proteins):
             # those columns in parseHits first.
 
             # One registry index per hit, and the Structure and Complex objects of every
-            # (pdb, chain) the store names. No per-hit object is built: see
+            # target chain the store names. No per-hit object is built: see
             # map_hits_to_structures and Protein.structure_annotations.
-            pdb_table = MMseqs2.decode_pdb_table(hit_store)
-            store_structure_idx = map_hits_to_structures(hit_store, pdb_table, proteins)
+            target_table = MMseqs2.decode_target_table(hit_store)
+            store_structure_idx = map_hits_to_structures(hit_store, target_table, proteins)
 
             registry = proteins.annotated_structures
             row_offsets = hit_store.row_offsets.tolist()
@@ -1799,10 +1788,10 @@ def autoTemplateSelection(config: Config, proteins: protein_package.Proteins):
 
                 if log_annotations:
                     for index in store_structure_idx[low:high].tolist():
-                        pdb_id, chain = registry[index]
-                        config.logger.info(f'Adding structural annotation: {prot_id} -> {pdb_id}:{chain}')
+                        structure_id, chain = registry[index]
+                        config.logger.info(f'Adding structural annotation: {prot_id} -> {mmcifParser.make_chain_id(structure_id, chain)}')
 
-            del pdb_table, store_structure_idx, row_offsets
+            del target_table, store_structure_idx, row_offsets
             del hit_store
 
             # What is built here stays alive for the rest of the chunk - one Structure per
@@ -1867,7 +1856,8 @@ def package_alignment_processes(
         db_id_vectors: np.ndarray[int],
         base_info_stores: list[tuple[ray.ObjectRef, ray.ObjectRef, ray.ObjectRef]],
         structure_columns: tuple[np.ndarray, np.ndarray, np.ndarray],
-        split_proteins: set[str] | None = None
+        split_proteins: set[str] | None = None,
+        lol_context: lolalign_stage.LolContext | None = None
         ):
     """split_proteins collects the proteins whose hits get spread over several alignment
     tasks; their package entries say so (complete=False), so align() leaves the interface
@@ -1908,11 +1898,14 @@ def package_alignment_processes(
                 alignment_results.append(align_remote_wrapper.remote(
                     mapping_dump, sequence_storage,
                     pos_db_storage, db_id_vectors, base_info_stores,
-                    [(prot_specific_mapping_dump, structure_db_id[split_a], structure_multi_chain[split_a], False)]))
+                    [(prot_specific_mapping_dump, structure_db_id[split_a], structure_multi_chain[split_a], False)],
+                    lol_context))
                 started_processes += 1
                 total_processes += 1
             else:
-                alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores))
+                alignment_results.append(align(
+                    config, [(prot_specific_mapping_dump, structure_db_id[split_a], structure_multi_chain[split_a], False)],
+                    db_id_vectors, base_info_stores, lol_context=lol_context))
             if config.verbosity >= 5:
                 config.logger.info(f'A, Start alignment package with cost: {split_cost} {len(alignment_results)=}')
 
@@ -1933,11 +1926,11 @@ def package_alignment_processes(
                     alignment_results.append(align_remote_wrapper.remote(
                         mapping_dump, sequence_storage, 
                         pos_db_storage, db_id_vectors, base_info_stores, 
-                        chunk))
+                        chunk, lol_context))
                     started_processes += 1
                     total_processes += 1
                 else:
-                    alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores))
+                    alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores, lol_context=lol_context))
                 if config.verbosity >= 5:
                     config.logger.info(f'B, Start alignment package with cost: {chunk_cost} {len(alignment_results)=}')
                 chunk = []
@@ -1955,11 +1948,11 @@ def package_alignment_processes(
             alignment_results.append(align_remote_wrapper.remote(
                 mapping_dump, sequence_storage,
                 pos_db_storage, db_id_vectors, base_info_stores,
-                chunk))
+                chunk, lol_context))
             started_processes += 1
             total_processes += 1
         else:
-            alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores))
+            alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores, lol_context=lol_context))
         if config.verbosity >= 5:
             config.logger.info(f'C, Start alignment package with cost: {chunk_cost} {len(alignment_results)=}')
         chunk = []
@@ -1971,11 +1964,11 @@ def package_alignment_processes(
                 alignment_results.append(align_remote_wrapper.remote(
                     mapping_dump, sequence_storage, 
                     pos_db_storage, db_id_vectors, base_info_stores,
-                    chunk))
+                    chunk, lol_context))
                 started_processes += 1
                 total_processes += 1
             else:
-                alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores))
+                alignment_results.append(align(config, chunk, db_id_vectors, base_info_stores, lol_context=lol_context))
             if config.verbosity >= 5:
                 config.logger.info(f'D, Start alignment package with cost: {chunk_cost} {len(alignment_results)=}')
             chunk = []
@@ -1988,9 +1981,12 @@ def process_align_outs(
         align_outs,
         warn_map,
         started_processes,
-        selection_totals: list[int] | None = None):
+        selection_totals: list[int] | None = None,
+        kept_collector: list | None = None):
     """selection_totals, when given, sums what align() reports about the interface limit:
-    [proteins selected in the alignment tasks, backmaps withheld]."""
+    [proteins selected in the alignment tasks, backmaps withheld]. kept_collector, when given,
+    collects the (prot db id, structure db id) arrays of the kept alignments of proteins with a
+    query model (the input of the hit expansion)."""
 
     total_integration_times = []
 
@@ -1998,7 +1994,9 @@ def process_align_outs(
         loop_times = []
         t_loop = time.time()
 
-        package_runtimes, selection_counts = out_chunks
+        package_runtimes, selection_counts, *kept = out_chunks
+        if kept_collector is not None and kept and len(kept[0]) > 0:
+            kept_collector.append(kept[0])
         if selection_totals is not None:
             selection_totals[0] += selection_counts[0]
             selection_totals[1] += selection_counts[1]
@@ -2013,6 +2011,420 @@ def process_align_outs(
         total_integration_times = aggregate_times(total_integration_times, loop_times)
         
     return (warn_map, total_integration_times, started_processes)
+
+
+def parse_new_complexes(
+        config: Config,
+        proteins: protein_package.Proteins,
+        all_complexes,
+        mapping_dump,
+        ligand_dump = None,
+        alignment_times: list | None = None):
+    """Parses the complexes that are not in the database yet (parse_complexes_body) and takes
+    their Structure rows, chain types and database ids into proteins. Returns the ligand dump, so
+    a second call (the hit expansion) can reuse it."""
+    if alignment_times is None:
+        alignment_times = []
+    t_al = time.time()
+
+    complex_parallel = parallel_db_access(config)
+    if ligand_dump is None:
+        stored_ligands = retrieve_stored_ligands(config)
+
+        t_al = add_to_times(alignment_times, t_al, f'retrieve_stored_ligands {len(stored_ligands)=}')
+
+        ligand_db = pdbParser.parseLigandDB(config.smiles_path, config.inchi_path)
+
+        t_al = add_to_times(alignment_times, t_al, 'parseLigandDB')
+
+        # An ObjectRef only when there is a ray to put it in; serial dispatch passes the
+        # tuple itself, which parse_complexes_body unpacks identically.
+        ligand_dump = ray.put((stored_ligands, ligand_db)) if complex_parallel else (stored_ligands, ligand_db)
+
+        t_al = add_to_times(alignment_times, t_al, 'put ligandDB')
+
+    small_chunksize, big_chunksize, n_of_small_chunks, n_of_big_chunks = calculate_chunksizes(config.proc_n, len(all_complexes))
+
+    chunk = []
+    n = 0
+    parse_complex_process = []
+    for struct_id in all_complexes:
+        chunk.append(struct_id)
+        if n < n_of_big_chunks:
+            if len(chunk) == big_chunksize:
+                parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
+                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
+
+                chunk = []
+                n += 1
+        elif n <= n_of_big_chunks + n_of_small_chunks:
+            if len(chunk) == small_chunksize:
+                parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
+                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
+                chunk = []
+                n += 1
+        else:
+            config.logger.info('Warning: too few chunks')
+
+    if len(chunk) != 0:
+        parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
+                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
+
+    # Serial dispatch already produced the values; ray.get would raise
+    # check_connected() with no ray running, even on an empty list.
+    complex_parse_results = ray.get(parse_complex_process) if complex_parallel else parse_complex_process
+
+    t_al = add_to_times(alignment_times, t_al, 'parse complexes')
+
+    internal_structure_db_ids = []
+    n_complex_rows = 0
+    for outs in complex_parse_results:
+        structure_db_id_lists: list[list[tuple[int, str, str]]]
+        structure_db_id_lists, atom_count_list, compl_id_struct_id_tuples = outs
+        for db_nr, structure_db_id_list in enumerate(structure_db_id_lists):
+            for s_id, pdb_id, chain in structure_db_id_list:
+                internal_structure_db_id = 100*s_id + db_nr
+                internal_structure_db_ids.append(internal_structure_db_id)
+                #config.logger.info(f'{pdb_id=} {chain=} {internal_structure_db_id=}')
+                
+                if not proteins.contains_structure(pdb_id, chain):
+                    
+                    struct = structure_package.Structure(pdb_id, chain, database_id=internal_structure_db_id)
+                    proteins.add_structure(pdb_id, chain, struct)
+                else:
+                    proteins.set_structure_db_id(pdb_id, chain, internal_structure_db_id)
+                proteins.set_structure_stored(pdb_id, chain, True)
+
+        for struct_id, atom_count, chain_type_map, chain_origins in atom_count_list:
+            proteins.set_atom_count(struct_id, atom_count)
+            proteins.complexes[struct_id].chains = chain_type_map
+            proteins.complexes[struct_id].chain_origins = chain_origins
+
+        n_complex_rows += len(compl_id_struct_id_tuples)
+        for compl_db_id, struct_id, resolution in compl_id_struct_id_tuples:
+            try:
+                proteins.complexes[struct_id].database_id = compl_db_id
+                proteins.complexes[struct_id].resolution = resolution
+            except KeyError:
+                continue
+
+    if len(internal_structure_db_ids) > 0:
+        misdi = max(internal_structure_db_ids)
+        if misdi > proteins.max_internal_struct_db_id:
+            proteins.max_internal_struct_db_id = misdi
+
+
+    add_to_times(alignment_times, t_al, f'process complex parse results ({len(internal_structure_db_ids)} structures, {n_complex_rows} complex rows)')
+    return ligand_dump
+
+
+def attach_hits(
+        proteins: protein_package.Proteins,
+        new_hits: dict[str, list[tuple[str, str]]]) -> dict[str, np.ndarray]:
+    """Adds hits found after the sequence search (foldseek.expansion) to their proteins.
+
+    Makes the Structure and Complex objects as map_hits_to_structures does, registers each
+    (structure id, chain) once and appends it to the protein's structure_idx unless the protein
+    has it already. Returns per protein the registry indices it newly got.
+    """
+    registry = proteins.annotated_structures
+    registry_index = proteins.annotated_structure_index
+    added: dict[str, np.ndarray] = {}
+    for prot_id, keys in new_hits.items():
+        protein = proteins.protein_map[prot_id]
+        known = set() if protein.structure_idx is None else set(protein.structure_idx.tolist())
+        indices: list[int] = []
+        for structure_id, chain in keys:
+            if structure_id not in proteins.complexes:
+                proteins.complexes[structure_id] = complex_package.Complex(structure_id, None)
+            if not proteins.contains_structure(structure_id, chain):
+                proteins.add_structure(structure_id, chain, structure_package.Structure(structure_id, chain, seq_len = None))
+            key = (structure_id, chain)
+            index = registry_index.get(key)
+            if index is None:
+                index = len(registry)
+                registry_index[key] = index
+                registry.append(key)
+            if index in known:
+                continue
+            known.add(index)
+            indices.append(index)
+        if indices:
+            new_idx = np.array(indices, dtype = np.int32)
+            protein.add_structure_idx(new_idx, registry)
+            added[prot_id] = new_idx
+    return added
+
+
+def expand_hits_round(
+        config: Config,
+        proteins: protein_package.Proteins,
+        kept_collector: list[np.ndarray],
+        query_plan,
+        base_info: StructBaseInfo,
+        mapping_dumps: dict[str, tuple],
+        mapping_dump,
+        ligand_dump,
+        sequence_storage,
+        pos_db_storage,
+        split_proteins: set[str],
+        selection_totals: list[int],
+        multi_chain_hits: dict[str, int],
+        alignment_times: list) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """The hit expansion and the second alignment round (foldseek.expansion).
+
+    The new hits are attached to their proteins; structures already in the database are taken
+    from there, the complexes of the others parsed (unless this run parsed them already); then
+    the new hits are aligned through the proteins' query units, and by sequence for the proteins
+    without. Returns the structure columns over the extended registry, None when no hit was
+    added.
+    """
+    t0 = time.time()
+    timer = foldseek_binary.StepTimer()
+    kept_pairs = np.concatenate(kept_collector) if kept_collector else np.empty((0, 2), dtype = np.int64)
+    found = foldseek_expansion.expand(config, proteins, kept_pairs, query_plan, base_info, prot_ids = list(mapping_dumps))
+    timer.lap('expand')
+    new_hits = {prot_id: [(hit[0], hit[1]) for hit in hits]
+                for prot_id, hits in found.items() if prot_id in mapping_dumps}
+    new_idx = attach_hits(proteins, new_hits) if new_hits else {}
+    timer.lap('attach hits')
+    if not new_idx:
+        return None
+
+    new_structure_ids = {proteins.annotated_structures[index][0] for idx in new_idx.values() for index in idx.tolist()}
+    database.structureCheck(proteins, config, structure_ids = new_structure_ids)
+    timer.lap('structureCheck')
+    # Not the complexes of this run: drawing replaces their objects by stored ones, which
+    # paraAnnotate would skip.
+    in_database = {structure_id for structure_id in new_structure_ids
+                   if proteins.complexes[structure_id].database_id is None
+                   and any(structure.stored for structure in proteins.structures.get(structure_id, {}).values())}
+    if in_database:
+        database.draw_complexes(config, proteins, stored_complexes = in_database)
+    timer.lap(f'draw complexes ({len(in_database)})')
+    to_parse = [structure_id for structure_id in new_structure_ids
+                if proteins.complexes[structure_id].database_id is None and not proteins.is_complex_stored(structure_id)]
+    if to_parse:
+        parse_new_complexes(config, proteins, to_parse, mapping_dump, ligand_dump = ligand_dump, alignment_times = alignment_times)
+    timer.lap(f'parse complexes ({len(to_parse)})')
+
+    structure_columns = annotated_structure_columns(proteins)
+    structure_len, structure_db_id, structure_multi_chain = structure_columns
+
+    # Base infos of the new hits; the query units carry their own sequences.
+    mask = np.zeros(max(proteins.max_internal_struct_db_id, int(structure_db_id.max(initial = 0))) + 1, dtype = bool)
+    for idx in new_idx.values():
+        mask[structure_db_id[idx]] = True
+    timer.lap('structure columns')
+    db_id_vectors, base_info_stores, base_info_times = prepare_struct_base_info_store(mask, config)
+    alignment_times.append(base_info_times)
+    del mask
+    timer.lap('base infos')
+
+    lol_context, _ = lolalign_stage.prepare(config, proteins, list(new_idx), structure_columns, db_id_vectors, base_info_stores,
+                                            query_plan = query_plan, hit_idx = new_idx)
+    timer.lap('lolalign')
+    if lol_context is None:
+        # LoLalign failed. Remote structural hits through the sequence alignment would nearly all
+        # fall below seq_thresh; the new hits of the proteins with query units stay without
+        # alignment and so without effect on the classification. The proteins without units get
+        # the sequence alignment either way.
+        with_units = [prot_id for prot_id in new_idx if prot_id in query_plan.proteins]
+        if with_units:
+            config.errorlog.add_warning(f'Hit expansion: no LoLalign context for the new hits, those of {len(with_units)} '
+                                        'proteins with query units are not aligned')
+        new_idx = {prot_id: idx for prot_id, idx in new_idx.items() if prot_id not in query_plan.proteins}
+        if not new_idx:
+            return structure_columns
+
+    protein_packages: dict[str, tuple[tuple, np.ndarray]] = {}
+    cost_map: dict[str, int] = {}
+    total_cost = 0
+    for prot_id, idx in new_idx.items():
+        seq_len = len(proteins.get_sequence(prot_id))
+        lengths = structure_len[idx]
+        cost = int((seq_len * np.where(lengths >= 0, lengths, seq_len)).sum()) if config.proc_n > 1 else 0
+        protein_packages[prot_id] = (mapping_dumps[prot_id], idx)
+        cost_map[prot_id] = cost
+        total_cost += cost
+        multi_chain_hits[prot_id] = multi_chain_hits.get(prot_id, 0) + int(structure_multi_chain[idx].sum())
+
+    if parallel_db_access(config):
+        db_id_vectors = ray.put(db_id_vectors)
+
+    timer.lap('packages')
+    kept: list[np.ndarray] = []
+    run_alignment_round(config, proteins, protein_packages, cost_map, total_cost, structure_columns,
+                        mapping_dump, sequence_storage, pos_db_storage, db_id_vectors, base_info_stores,
+                        lol_context, split_proteins, selection_totals, alignment_times, kept)
+    timer.lap('alignment round')
+
+    # How many of the new hits the second round kept, per database, rank and probability: the data
+    # for choosing the expansion's caps (expansion_diagnostics.tsv).
+    prot_of_db_id = {proteins.get_protein_db_id(prot_id): prot_id for prot_id in new_idx}
+    chain_of_db_id = {int(structure_db_id[index]): proteins.annotated_structures[index]
+                      for idx in new_idx.values() for index in idx.tolist()}
+    kept_new: set[tuple[str, str, str]] = set()
+    for pairs in kept:
+        for prot_db_id, kept_db_id in pairs.tolist():
+            if prot_db_id in prot_of_db_id and kept_db_id in chain_of_db_id:
+                kept_new.add((prot_of_db_id[prot_db_id], *chain_of_db_id[kept_db_id]))
+    if found and all(len(hit) >= 7 for hits in found.values() for hit in hits[:1]):
+        foldseek_expansion.write_expansion_diagnostics(config, found, kept_new, unit_proteins = set(query_plan.proteins))
+    timer.lap('diagnostics')
+    if config.verbosity >= 1:
+        config.logger.info(
+            f'Hit expansion: {sum(len(idx) for idx in new_idx.values())} new hits of {len(new_idx)} proteins, '
+            f'{len(to_parse)} complexes parsed, {sum(len(k) for k in kept)} alignments kept ({time.time() - t0:.1f}s)')
+    if config.verbosity >= 2:
+        config.logger.info(f'Hit expansion round steps: {timer.summary()}')
+    return structure_columns
+
+
+def run_alignment_round(
+        config: Config,
+        proteins: protein_package.Proteins,
+        protein_packages: dict[str, tuple[tuple, np.ndarray]],
+        cost_map: dict[str, int],
+        total_cost: int,
+        structure_columns: tuple[np.ndarray, np.ndarray, np.ndarray],
+        mapping_dump,
+        sequence_storage,
+        pos_db_storage,
+        db_id_vectors,
+        base_info_stores,
+        lol_context,
+        split_proteins: set[str],
+        selection_totals: list[int],
+        alignment_times: list,
+        kept_collector: list | None = None) -> None:
+    """Aligns the packages (protein -> (mapping dump, structure_idx of the hits to align)) in
+    tasks of about equal cost and waits for all of them. The tasks write the Alignment rows."""
+    t_al = time.time()
+
+    min_optimal_cost = 5_000_000 #too small jobs generate overhead
+    max_optimal_cost = 10_000_000_000 #too large jobs can lead to ray.get to freeze
+    optimal_chunk_cost = max([min_optimal_cost, min([(total_cost// config.proc_n) + 1, max_optimal_cost])])
+
+    if config.verbosity >= 3:
+        config.logger.info(f'Total cost for alignment: {total_cost=:_} {optimal_chunk_cost=:_}')
+
+    alignment_results = []
+
+    chunk = []
+    chunk_cost = 0
+
+    prots_todo: list[str] = list(protein_packages.keys())
+
+    started_processes = 0
+    total_processes = 0
+
+    t_al = add_to_times(alignment_times, t_al, label = f'extend prots_todo {len(prots_todo)=}') #6
+
+    while started_processes < config.proc_n and len(prots_todo) > 0:
+        (alignment_results, started_processes,
+         protein_packages, cost_map, chunk, 
+         chunk_cost, prots_todo, total_processes) = package_alignment_processes(prots_todo, cost_map, optimal_chunk_cost,
+                                                                                    proteins, protein_packages, alignment_results,
+                                                                                    started_processes, chunk, chunk_cost, config,
+                                                                                    mapping_dump, sequence_storage, pos_db_storage,
+                                                                                    total_processes, db_id_vectors, base_info_stores,
+                                                                                    structure_columns,
+                                                                                    split_proteins, lol_context=lol_context
+                                                                                )
+
+    t_al = add_to_times(alignment_times, t_al, label = 'Initial pack alignment processes') #7
+
+    warn_map = set()
+
+    if parallel_db_access(config):
+
+        total_loop_times = []
+        while True:
+            loop_times = []
+            t_loop = time.time()
+
+            if started_processes >= config.proc_n or len(prots_todo) == 0:
+                if config.verbosity >= 5:
+                    config.logger.info(f'Ray wait without timeout {started_processes=}')
+
+                ready, not_ready = ray.wait(alignment_results)
+            else:
+                if config.verbosity >= 5:
+                    config.logger.info('Ray wait with timeout')
+                ready, not_ready = ray.wait(alignment_results, timeout = 0.01)
+
+            t_loop = add_to_times(loop_times, t_loop, label = 'alignment wait')
+
+            if len(ready) > 0:
+                align_outs = ray.get(ready)
+                
+                t_loop = add_to_times(loop_times, t_loop, label = 'ray.get')
+
+                (warn_map, package_runtimes, started_processes) = process_align_outs(align_outs, warn_map, started_processes, selection_totals, kept_collector)
+
+                loop_times.append(package_runtimes)
+                t_loop = add_to_times(loop_times, t_loop, label = 'process_align_outs')
+            else:
+                t_loop = add_to_times(loop_times, t_loop, label = 'ray.get')
+                loop_times.append([])
+                t_loop = add_to_times(loop_times, t_loop, label = 'process_align_outs')
+
+            new_alignment_results = []
+            if len(prots_todo) > 0 or len(chunk) > 0:
+                (new_alignment_results, started_processes,
+                 protein_packages, cost_map, chunk, 
+                 chunk_cost, prots_todo, total_processes) = package_alignment_processes(
+                                                                                            prots_todo, cost_map, optimal_chunk_cost,
+                                                                                            proteins, protein_packages, new_alignment_results,
+                                                                                            started_processes, chunk, chunk_cost, config,
+                                                                                            mapping_dump, sequence_storage, pos_db_storage,
+                                                                                            total_processes, db_id_vectors, base_info_stores,
+                                                                                            structure_columns,
+                                                                                            split_proteins, lol_context=lol_context
+                                                                                        )
+                
+            t_loop = add_to_times(loop_times, t_loop, label = 'package new processes in wait loop')
+
+            total_loop_times = aggregate_times(total_loop_times, loop_times)
+
+            alignment_results = new_alignment_results + not_ready
+
+            if config.verbosity >= 5:
+                config.logger.info(f'Proteins to do: {len(prots_todo)}, Chunk: {len(chunk)}, Pending processes: {len(alignment_results)} {started_processes=} {total_processes=}')
+
+            if len(alignment_results) == 0 and len(prots_todo) == 0 and len(chunk) == 0:
+                if started_processes != 0 or len(prots_todo) != 0:
+                    config.logger.info(f'\nWarning: left alignment loop while stuff was still to do {started_processes=} {prots_todo=}\n')
+                break
+
+        alignment_times.append(total_loop_times)
+
+    else: #serial mode omitting ray
+
+        while True:
+            align_outs = alignment_results
+            (warn_map, package_runtimes, started_processes) = process_align_outs(align_outs, warn_map, started_processes, selection_totals, kept_collector)
+
+            n = len(prots_todo)
+            if n == 0:
+                break
+            m = len(protein_packages[list(prots_todo)[0]][1])
+
+            if started_processes < config.proc_n and len(prots_todo) > 0:
+                alignment_results, started_processes, protein_packages, cost_map, chunk, chunk_cost, prots_todo, total_processes = package_alignment_processes(prots_todo, cost_map, optimal_chunk_cost, proteins, protein_packages, alignment_results, started_processes, chunk, chunk_cost, config, mapping_dump, sequence_storage, pos_db_storage, total_processes, db_id_vectors, base_info_stores, structure_columns, split_proteins, lol_context=lol_context)
+            else:
+                break
+
+            if config.verbosity >= 5:
+                config.logger.info(f'Proteins to do: {len(prots_todo)}, Chunk: {len(chunk)}, Pending processes: {len(alignment_results)}')
+
+            if n == len(prots_todo) and n ==1 and m == len(protein_packages[list(prots_todo)[0]][1]):
+                config.errorlog.add_error('Alignment todo list not decreased in serial alignment')
+                break
+
+
+    add_to_times(alignment_times, t_al, label = f'Alignment wait loop {total_processes=}')
 
 
 def paraAlignment(
@@ -2134,89 +2546,11 @@ def paraAlignment(
     if config.verbosity >= 2:
         print_times(total_times, label='process getAlignment prot_ids', logger=config.logger)
 
-    stored_ligands = retrieve_stored_ligands(config)
+    # Builds a Structure object per parsed chain while the driver holds a large heap.
+    with foldseek_binary.frozen_heap():
+        ligand_dump = parse_new_complexes(config, proteins, all_complexes, mapping_dump, alignment_times = alignment_times)
 
-    t_al = add_to_times(alignment_times, t_al, f'retrieve_stored_ligands {len(stored_ligands)=}')
-
-    ligand_db = pdbParser.parseLigandDB(config.smiles_path, config.inchi_path)
-
-    t_al = add_to_times(alignment_times, t_al, 'parseLigandDB')
-
-    # An ObjectRef only when there is a ray to put it in; serial dispatch passes the
-    # tuple itself, which parse_complexes_body unpacks identically.
-    complex_parallel = parallel_db_access(config)
-    ligand_dump = ray.put((stored_ligands, ligand_db)) if complex_parallel else (stored_ligands, ligand_db)
-
-    t_al = add_to_times(alignment_times, t_al, 'put ligandDB')
-
-    small_chunksize, big_chunksize, n_of_small_chunks, n_of_big_chunks = calculate_chunksizes(config.proc_n, len(all_complexes))
-
-    chunk = []
-    n = 0
-    parse_complex_process = []
-    for struct_id in all_complexes:
-        chunk.append(struct_id)
-        if n < n_of_big_chunks:
-            if len(chunk) == big_chunksize:
-                parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
-                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
-
-                chunk = []
-                n += 1
-        elif n <= n_of_big_chunks + n_of_small_chunks:
-            if len(chunk) == small_chunksize:
-                parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
-                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
-                chunk = []
-                n += 1
-        else:
-            config.logger.info('Warning: too few chunks')
-
-    if len(chunk) != 0:
-        parse_complex_process.append(parse_complexes.remote(mapping_dump, chunk, ligand_dump)
-                                             if complex_parallel else parse_complexes_body(config, chunk, ligand_dump))
-
-    # Serial dispatch already produced the values; ray.get would raise
-    # check_connected() with no ray running, even on an empty list.
-    complex_parse_results = ray.get(parse_complex_process) if complex_parallel else parse_complex_process
-
-    t_al = add_to_times(alignment_times, t_al, 'parse complexes')
-
-    internal_structure_db_ids = []
-    for outs in complex_parse_results:
-        structure_db_id_lists: list[list[tuple[int, str, str]]]
-        structure_db_id_lists, atom_count_list, compl_id_struct_id_tuples = outs
-        for db_nr, structure_db_id_list in enumerate(structure_db_id_lists):
-            for s_id, pdb_id, chain in structure_db_id_list:
-                internal_structure_db_id = 100*s_id + db_nr
-                internal_structure_db_ids.append(internal_structure_db_id)
-                #config.logger.info(f'{pdb_id=} {chain=} {internal_structure_db_id=}')
-                
-                if not proteins.contains_structure(pdb_id, chain):
-                    
-                    struct = structure_package.Structure(pdb_id, chain, database_id=internal_structure_db_id)
-                    proteins.add_structure(pdb_id, chain, struct)
-                else:
-                    proteins.set_structure_db_id(pdb_id, chain, internal_structure_db_id)
-                proteins.set_structure_stored(pdb_id, chain, True)
-
-        for struct_id, atom_count, chain_type_map in atom_count_list:
-            proteins.set_atom_count(struct_id, atom_count)
-            proteins.complexes[struct_id].chains = chain_type_map
-
-        for compl_db_id, struct_id, resolution in compl_id_struct_id_tuples:
-            try:
-                proteins.complexes[struct_id].database_id = compl_db_id
-                proteins.complexes[struct_id].resolution = resolution
-            except KeyError:
-                continue
-
-    if len(internal_structure_db_ids) > 0:
-        misdi = max(internal_structure_db_ids)
-        if misdi > proteins.max_internal_struct_db_id:
-            proteins.max_internal_struct_db_id = misdi
-
-    t_al = add_to_times(alignment_times, t_al, 'process complex parse results')
+    t_al = time.time()
 
     total_cost = 0
     cost_map = {}
@@ -2356,6 +2690,28 @@ def paraAlignment(
     db_id_vectors, base_info_stores, base_info_times = prepare_struct_base_info_store(structure_db_id_mask, config)
     del structure_db_id_mask
 
+    # Before the alignment tasks start: they map the proteins with a query model through
+    # its LoLalign results (foldseek.lolalign_stage) and align the rest as before.
+    lol_context = None
+    query_plan = None
+    if len(protein_packages) > 0 and lolalign_stage.lolalign_enabled(config):
+        with foldseek_binary.frozen_heap():
+            lol_context, query_plan = lolalign_stage.prepare(config, proteins, list(protein_packages.keys()), structure_columns,
+                                                               db_id_vectors, base_info_stores)
+
+    t_al = add_to_times(alignment_times, t_al, label = 'LoLalign')
+
+    # Every protein takes part in the hit expansion, with query units or not; query_plan is set
+    # whenever LoLalign ran, even if no protein got units.
+    expand_hits = query_plan is not None and len(protein_packages) > 0 and foldseek_expansion.expansion_enabled(config)
+    if expand_hits:
+        # Their Alignment rows come in two rounds, so no task sees a protein's whole ranking: all
+        # backmaps are written (complete=False) and pruned once after the second round.
+        split_proteins.update(protein_packages)
+        # package_alignment_processes consumes protein_packages; round two needs the dumps again.
+        mapping_dumps = {prot_id: package[0] for prot_id, package in protein_packages.items()}
+        round1_base_info = StructBaseInfo(db_id_vectors, base_info_stores)
+
     if parallel_db_access(config):
         # One row per structure, so ~5.8 MB at the 180k structures a 500 protein run
         # reaches, and every alignment task needs all of it. Passed by value it was
@@ -2371,128 +2727,30 @@ def paraAlignment(
 
     t_al = add_to_times(alignment_times, t_al, label = 'Prepare Structure Storage')
 
-    min_optimal_cost = 5_000_000 #too small jobs generate overhead
-    max_optimal_cost = 10_000_000_000 #too large jobs can lead to ray.get to freeze
-    optimal_chunk_cost = max([min_optimal_cost, min([(total_cost// config.proc_n) + 1, max_optimal_cost])])
+    kept_collector: list[np.ndarray] = []
+    run_alignment_round(config, proteins, protein_packages, cost_map, total_cost, structure_columns,
+                        mapping_dump, sequence_storage, pos_db_storage, db_id_vectors, base_info_stores,
+                        lol_context, split_proteins, selection_totals, alignment_times, kept_collector)
 
-    if config.verbosity >= 3:
-        config.logger.info(f'Total cost for alignment: {total_cost=:_} {optimal_chunk_cost=:_}')
+    t_al = add_to_times(alignment_times, t_al, label = 'Alignment round') #8
 
-    alignment_results = []
+    # Hit expansion (foldseek.expansion): new structures for the proteins, from a structural search
+    # with the heads of the clusters of their kept hits (and their query units), aligned in a
+    # second round. It also extends structure_idx, so the columns are read again for the pruning below.
+    if expand_hits:
+        with foldseek_binary.frozen_heap():
+            expanded_columns = expand_hits_round(
+                config, proteins, kept_collector, query_plan, round1_base_info, mapping_dumps, mapping_dump,
+                ligand_dump, sequence_storage, pos_db_storage, split_proteins, selection_totals, multi_chain_hits,
+                alignment_times)
+        if expanded_columns is not None:
+            structure_len, structure_db_id, structure_multi_chain = expanded_columns
+        del round1_base_info, mapping_dumps
 
-    chunk = []
-    chunk_cost = 0
+    t_al = add_to_times(alignment_times, t_al, label = 'Hit expansion')
 
-    prots_todo: list[str] = list(protein_packages.keys())
-
-    started_processes = 0
-    total_processes = 0
-
-    t_al = add_to_times(alignment_times, t_al, label = f'extend prots_todo {len(prots_todo)=}') #6
-
-    while started_processes < config.proc_n and len(prots_todo) > 0:
-        (alignment_results, started_processes,
-         protein_packages, cost_map, chunk, 
-         chunk_cost, prots_todo, total_processes) = package_alignment_processes(prots_todo, cost_map, optimal_chunk_cost,
-                                                                                    proteins, protein_packages, alignment_results,
-                                                                                    started_processes, chunk, chunk_cost, config,
-                                                                                    mapping_dump, sequence_storage, pos_db_storage,
-                                                                                    total_processes, db_id_vectors, base_info_stores,
-                                                                                    structure_columns,
-                                                                                    split_proteins
-                                                                                )
-
-    t_al = add_to_times(alignment_times, t_al, label = 'Initial pack alignment processes') #7
-
-    warn_map = set()
-
-    if parallel_db_access(config):
-
-        total_loop_times = []
-        while True:
-            loop_times = []
-            t_loop = time.time()
-
-            if started_processes >= config.proc_n or len(prots_todo) == 0:
-                if config.verbosity >= 5:
-                    config.logger.info(f'Ray wait without timeout {started_processes=}')
-
-                ready, not_ready = ray.wait(alignment_results)
-            else:
-                if config.verbosity >= 5:
-                    config.logger.info('Ray wait with timeout')
-                ready, not_ready = ray.wait(alignment_results, timeout = 0.01)
-
-            t_loop = add_to_times(loop_times, t_loop, label = 'alignment wait')
-
-            if len(ready) > 0:
-                align_outs = ray.get(ready)
-                
-                t_loop = add_to_times(loop_times, t_loop, label = 'ray.get')
-
-                (warn_map, package_runtimes, started_processes) = process_align_outs(align_outs, warn_map, started_processes, selection_totals)
-
-                loop_times.append(package_runtimes)
-                t_loop = add_to_times(loop_times, t_loop, label = 'process_align_outs')
-            else:
-                t_loop = add_to_times(loop_times, t_loop, label = 'ray.get')
-                loop_times.append([])
-                t_loop = add_to_times(loop_times, t_loop, label = 'process_align_outs')
-
-            new_alignment_results = []
-            if len(prots_todo) > 0 or len(chunk) > 0:
-                (new_alignment_results, started_processes,
-                 protein_packages, cost_map, chunk, 
-                 chunk_cost, prots_todo, total_processes) = package_alignment_processes(
-                                                                                            prots_todo, cost_map, optimal_chunk_cost,
-                                                                                            proteins, protein_packages, new_alignment_results,
-                                                                                            started_processes, chunk, chunk_cost, config,
-                                                                                            mapping_dump, sequence_storage, pos_db_storage,
-                                                                                            total_processes, db_id_vectors, base_info_stores,
-                                                                                            structure_columns,
-                                                                                            split_proteins
-                                                                                        )
-                
-            t_loop = add_to_times(loop_times, t_loop, label = 'package new processes in wait loop')
-
-            total_loop_times = aggregate_times(total_loop_times, loop_times)
-
-            alignment_results = new_alignment_results + not_ready
-
-            if config.verbosity >= 5:
-                config.logger.info(f'Proteins to do: {len(prots_todo)}, Chunk: {len(chunk)}, Pending processes: {len(alignment_results)} {started_processes=} {total_processes=}')
-
-            if len(alignment_results) == 0 and len(prots_todo) == 0 and len(chunk) == 0:
-                if started_processes != 0 or len(prots_todo) != 0:
-                    config.logger.info(f'\nWarning: left alignment loop while stuff was still to do {started_processes=} {prots_todo=}\n')
-                break
-
-        alignment_times.append(total_loop_times)
-
-    else: #serial mode omitting ray
-
-        while True:
-            align_outs = alignment_results
-            (warn_map, package_runtimes, started_processes) = process_align_outs(align_outs, warn_map, started_processes, selection_totals)
-
-            n = len(prots_todo)
-            if n == 0:
-                break
-            m = len(protein_packages[list(prots_todo)[0]][1])
-
-            if started_processes < config.proc_n and len(prots_todo) > 0:
-                alignment_results, started_processes, protein_packages, cost_map, chunk, chunk_cost, prots_todo, total_processes = package_alignment_processes(prots_todo, cost_map, optimal_chunk_cost, proteins, protein_packages, alignment_results, started_processes, chunk, chunk_cost, config, mapping_dump, sequence_storage, pos_db_storage, total_processes, db_id_vectors, base_info_stores, structure_columns, split_proteins)
-            else:
-                break
-
-            if config.verbosity >= 5:
-                config.logger.info(f'Proteins to do: {len(prots_todo)}, Chunk: {len(chunk)}, Pending processes: {len(alignment_results)}')
-
-            if n == len(prots_todo) and n ==1 and m == len(protein_packages[list(prots_todo)[0]][1]):
-                config.errorlog.add_error('Alignment todo list not decreased in serial alignment')
-                break
-
-    t_al = add_to_times(alignment_times, t_al, label = f'Alignment wait loop {total_processes=}') #8
+    # The homology models were query structures of both rounds and of the expansion search.
+    lolalign_stage.remove_model_folder(config)
 
     backmap_pruning_candidates = [proteins.get_protein_db_id(prot_id) for prot_id in split_proteins
                                   if multi_chain_hits.get(prot_id, 0) > keep_all_annotations]
@@ -2532,11 +2790,12 @@ def paraAlignment(
 
 #called (also) by indel_analysis.py
 @ray.remote(max_calls=1)
-def align_remote_wrapper(align_dump, sequence_storage, pos_db_storage, db_id_vectors, base_info_stores, package):
+def align_remote_wrapper(align_dump, sequence_storage, pos_db_storage, db_id_vectors, base_info_stores, package, lol_context=None):
 
     config = align_dump
     reset_logger_for_remotes(config)
-    return align(config, package, db_id_vectors, base_info_stores, remote = True, sequence_storage=sequence_storage, pos_db_storage=pos_db_storage)
+    return align(config, package, db_id_vectors, base_info_stores, remote = True, sequence_storage=sequence_storage, pos_db_storage=pos_db_storage,
+                 lol_context=lol_context)
 
 
 def align(
@@ -2546,8 +2805,16 @@ def align(
         base_info_stores: list[tuple[ray.ObjectRef, ray.ObjectRef, ray.ObjectRef]],
         remote=False,
         sequence_storage=None,
-        pos_db_storage=None
+        pos_db_storage=None,
+        lol_context: lolalign_stage.LolContext | None = None
         ):
+    """Aligns the proteins of the package to their hits and writes the Alignment rows.
+
+    With lol_context, a protein that has a query model reaches its hits through the
+    query model's LoLalign alignments (foldseek.lolalign_stage); the query model itself
+    and the hits without a LoLalign result get the sequence alignment. With lol_context, the
+    kept (protein, structure) pairs of every protein are returned too, for the hit expansion.
+    """
     
     #results = []
     align_times = []
@@ -2560,32 +2827,18 @@ def align(
     #for _, struct_db_ids in package[1:]:
     #    all_struct_db_ids = np.union1d(all_struct_db_ids, struct_db_ids)
 
-    resolutions_stores: list[np.ndarray[float]] = []
-    bytes_matrix_stores: list[np.ndarray[bytes]] = []
-    id_list_stores: list[np.ndarray[bytes]] = []
-
-    for base_info_store in base_info_stores:
-        try:
-            p_id_list, p_bytes_matrix, p_resolutions = base_info_store
-            # deref, not ray.get: these are ObjectRefs when the base info store was
-            # built under ray and the plain arrays when it was built serially.
-            resolutions_stores.append(deref(p_resolutions))
-            bytes_matrix_stores.append(deref(p_bytes_matrix))
-            id_list_stores.append(deref(p_id_list))
-        except TypeError:
-            resolutions_stores.append([])
-            bytes_matrix_stores.append([])
-            id_list_stores.append([])
-            
+    base_info = StructBaseInfo(db_id_vector, base_info_stores)
 
     t_align = add_to_times(align_times, t_align, label = f'db id union {config.option_seq_thresh=}')
 
-    #struct_info_dict: dict[int, tuple[str, str, tuple, float]]
-    #struct_info_dict, retrieval_times = get_struct_base_infos(all_struct_db_ids, config)
-
-    #align_times.append(retrieval_times)
-
-    struct_store_dict = {row[0]: row[1:] for row in db_id_vector}
+    if lol_context is not None:
+        pair_store = deref(lol_context.pair_store)
+        query_unit_store = deref(lol_context.query_units)
+    # Method, Struct_Score, Struct_Prob, Struct_LDDT, Struct_TM, when the database has them
+    # (repairDB.has_structural_alignment_columns).
+    structural_columns = getattr(config, 'structural_alignment_columns_enabled', False)
+    sequence_alignment_extras = [lolalign_stage.METHOD_SEQUENCE, None, None, None, None]
+    lolalign_min_prob = getattr(config, 'lolalign_min_prob', 0.5)
 
     t_align = add_to_times(align_times, t_align, label = 'retrieve struct infos')
 
@@ -2598,6 +2851,8 @@ def align(
     rank_as_float32 = config.db_address != '-'
     n_proteins_selected = 0
     n_backmaps_withheld = 0
+    # (prot db id, structure db id) of the kept alignments of proteins with a query model.
+    kept_pairs: list[tuple[int, int]] = []
 
     total_loop_times = []
     for (prot_specific_mapping_dump, structure_infos, multi_chain_flags, complete) in package:
@@ -2617,7 +2872,13 @@ def align(
 
         t_loop = add_to_times(loop_times, t_loop, label='get mapping dump')
 
-        counts = [0 for _ in range(5)]
+        # no db id, above res_thresh, alignment error, no result, below seq_thresh, through LoLalign
+        counts = [0 for _ in range(6)]
+
+        # The protein's query units (foldseek.query_units) and the structure db ids of their
+        # sources, which keep the sequence alignment.
+        query = None if lol_context is None else foldseek_stores.lookup_query_units(query_unit_store, prot_db_id)
+        query_sources = set() if query is None else set(query[1].tolist())
         # [prot_db_id, structure_db_id, seq_id, coverage, packed_alignment, db_backmap or None];
         # the backmaps are packed once it is known which are kept.
         protein_rows: list[list] = []
@@ -2630,8 +2891,7 @@ def align(
 
             #structure_id, chain, (seq_res_map, template_seq), resolution = struct_info_dict[structure_db_id]
 
-            db_nr, store_index, trailing_count = struct_store_dict[structure_db_id]
-            resolution = resolutions_stores[db_nr][store_index]
+            resolution = base_info.resolution(structure_db_id)
 
             if resolution > config.option_res_thresh:
                 counts[1] += 1
@@ -2640,38 +2900,44 @@ def align(
             inner_times = []
             t_inner = time.time()
 
-            fused_id = id_list_stores[db_nr][store_index].decode()
-            structure_id = fused_id[:-1]
-            chain = fused_id[-1]
-            packed_parse_data: bytes = bytes_matrix_stores[db_nr][store_index].rstrip(b'\x00')
-            if trailing_count > 0:
-               packed_parse_data = packed_parse_data + (b'\x00' * trailing_count)
-            try:
-                (seq_res_map, template_seq) = unpack(packed_parse_data)
-            except BaseException as err:
-                raise NameError(f'{err=}\n{structure_db_id=} {fused_id=} {packed_parse_data=}')
+            structure_id, chain = base_info.chain_id(structure_db_id)
+            (seq_res_map, template_seq) = base_info.parse_data(structure_db_id)
 
             t_inner = add_to_times(inner_times, t_inner, label = 'unpack data from base_info_store')
 
-            align_out = globalAlignment.alignBioPython(config,
-                                                        prot_id,
-                                                        seq,
-                                                        structure_id,
-                                                        None,
-                                                        chain,
-                                                        seq_info = (seq_res_map, template_seq),
-                                                        aligner_class = aligner_class)
-            
-            t_inner = add_to_times(inner_times, t_inner, label = 'alignBioPython')
+            structural_out = None
+            if query is not None and structure_db_id not in query_sources:
+                composed = lolalign_stage.compose_query_units(seq, template_seq, query, pair_store, structure_db_id)
+                if composed is not None:
+                    structural_out, lol_scores = composed
 
-            
-            if isinstance(align_out, str):
-                total_inner_times = aggregate_times(total_inner_times, inner_times)
-                counts[2] += 1
-                continue
             backmap: np.ndarray
-            (coverage, seq_id, sub_infos, backmap, _, bp_align_times, _, _) = align_out
-            inner_times.append(bp_align_times)
+            if structural_out is not None:
+                (coverage, seq_id, sub_infos, backmap) = structural_out
+                alignment_extras = [lolalign_stage.METHOD_LOLALIGN] + [float(value) for value in lol_scores]
+                counts[5] += 1
+                t_inner = add_to_times(inner_times, t_inner, label = 'compose LoLalign mapping')
+                inner_times.append([])
+            else:
+                align_out = globalAlignment.alignBioPython(config,
+                                                            prot_id,
+                                                            seq,
+                                                            structure_id,
+                                                            None,
+                                                            chain,
+                                                            seq_info = (seq_res_map, template_seq),
+                                                            aligner_class = aligner_class)
+                
+                t_inner = add_to_times(inner_times, t_inner, label = 'alignBioPython')
+
+                
+                if isinstance(align_out, str):
+                    total_inner_times = aggregate_times(total_inner_times, inner_times)
+                    counts[2] += 1
+                    continue
+                (coverage, seq_id, sub_infos, backmap, _, bp_align_times, _, _) = align_out
+                inner_times.append(bp_align_times)
+                alignment_extras = sequence_alignment_extras
             
             if sub_infos is None or seq_id is None:
                 total_inner_times = aggregate_times(total_inner_times, inner_times)
@@ -2682,7 +2948,15 @@ def align(
                 config.logger.info(f'Alignment of {prot_id} to {structure_id} {chain} successful: {seq_id=} {coverage=} {sub_infos=}')
 
 
-            if 100.0 * seq_id >= config.option_seq_thresh:
+            # A LoLalign row is judged by its homology probability: a structural alignment does not
+            # maximise identity as the sequence alignment does, and sound remote homologs fall
+            # below seq_thresh with it (foldseek.lolalign_stage).
+            if structural_out is not None:
+                keep_alignment = lol_scores[1] >= lolalign_min_prob
+            else:
+                keep_alignment = 100.0 * seq_id >= config.option_seq_thresh
+
+            if keep_alignment:
                 # Position db ids, which stay below 2**31. This is what gets
                 # concatenated into the backmap store during aggregation, where
                 # it is one of the biggest arrays held at once.
@@ -2699,24 +2973,17 @@ def align(
                     # interface.select_interface_annotations.
                     db_backmap = None
                 else:
-                    # pos_db_ids carries a -1 sentinel at index 0; its real ids
-                    # start at 1, matching backmap's 1-based positions. Two kinds
-                    # of entry have no position to point at and are folded onto
-                    # that sentinel, so they come out as the -1 the aggregation
-                    # side already tests for:
-                    #   - backmap holds -1 where a residue aligns to a gap, and a
-                    #     raw -1 index would wrap onto the last position instead
-                    #     of reaching the sentinel.
-                    #   - a protein only has Position objects up to its highest
-                    #     requested position, so residues past that have no id.
-                    #     The dense padded store this replaces returned its zero
-                    #     padding for them.
-                    position_indices = np.where(backmap < 0, 0, backmap)
-                    position_indices[position_indices >= len(pos_db_ids)] = 0
-                    db_backmap = pos_db_ids[position_indices].astype(np.int32, copy = False)
+                    db_backmap = globalAlignment.backmap_to_position_ids(backmap, pos_db_ids)
 
                 packed_alignment = pack(sub_infos)
-                protein_rows.append([prot_db_id, structure_db_id, seq_id, coverage, packed_alignment, db_backmap])
+                row = [prot_db_id, structure_db_id, seq_id, coverage, packed_alignment, db_backmap]
+                if structural_columns:
+                    row.extend(alignment_extras)
+                protein_rows.append(row)
+                # The hit expansion clusters the kept hits of every protein, with query units or
+                # not.
+                if lol_context is not None:
+                    kept_pairs.append((prot_db_id, structure_db_id))
 
                 #if is_alphafold_model(structure_id) and config.provide_msas:
                 #    fetch_msa(config, structure_id, prot_id, seq, seq_id, 1)
@@ -2765,7 +3032,7 @@ def align(
 
     t_align = add_to_times(align_times, t_align, label = 'insertAlignments')
 
-    return align_times, (n_proteins_selected, n_backmaps_withheld)
+    return align_times, (n_proteins_selected, n_backmaps_withheld), np.array(kept_pairs, dtype=np.int64).reshape(-1, 2)
 
 @ray.remote(max_calls=1)
 def parse_complexes(*args, **kwargs):
@@ -2774,128 +3041,65 @@ def parse_complexes(*args, **kwargs):
     return parse_complexes_body(*args, **kwargs)
 
 
+# Structures parse_complexes_body fetches at a time (bounds the mmCIF texts held at once).
+COMPLEX_PREFETCH_BATCH = 200
+
+
 def parse_complexes_body(config, complexes, ligand_dump):
+    """Complexes, structures and ligands of the newly hit structures, into the database.
+
+    Everything comes from the header categories of the structures' mmCIF (and, for PDB entries, the
+    header of the entry file): structural_analysis.complex_info. Structure rows (with their
+    Parse_Data, the alignment templates) are written for the kept Protein chains only; symmetry
+    copies are recorded in the complex, with the kept chain each one copies (Chain_Origins).
+    """
     reset_logger_for_remotes(config)
-    static_model_path=None
     structure_insertion_dict = {}
     results = []
     compl_values = []
     compl_iap = {}
-    for structure_id in complexes:
-        model_path = None
-
-        # find and sets model path in given custom db 
-        if config.custom_db_path:
-            custom_path_list = os.listdir(config.custom_db_path)
-            for model in custom_path_list:
-                if model.startswith(structure_id):
-                    model_path = config.custom_db_path + f"/{model}"
-
-        #is_model = False
-        elif config.model_db_active:
-            ret_of_is_model = is_model(structure_id)
-            if isinstance(ret_of_is_model, str):
-                config.errorlog.add_error(ret_of_is_model, logger=config.logger)
-            if ret_of_is_model:
-                if is_alphafold_model(structure_id):
-                    model_path = alphafold_model_id_to_file_path(structure_id, config)
-                else:
-                    model_path = complex_id_to_file_path(structure_id, config)
-                #is_model = True
-            else:
-                model_path = static_model_path
-        else:
-            model_path = static_model_path
-
-        parse_out = pdbParser.getStandardizedPdbFile(structure_id, config, model_path=model_path)
-
-        if parse_out is None or isinstance(parse_out, str):
+    prefetched = {}
+    for index, structure_id in enumerate(complexes):
+        # The SQL models of the next batch in one select per table (structure_source.mmcif_sources)
+        # rather than one locked select each.
+        if index % COMPLEX_PREFETCH_BATCH == 0:
+            batch = complexes[index:index + COMPLEX_PREFETCH_BATCH]
+            try:
+                prefetched = structure_source.mmcif_sources(batch, config)
+            except Exception:
+                config.errorlog.add_warning(f'Prefetching {len(batch)} structures failed, they are read one by one: {traceback.format_exc()}')
+                prefetched = {}
+        try:
+            info = structural_analysis.complex_info(structure_id, config, source = prefetched.get(structure_id))
+        except Exception:
+            config.errorlog.add_warning(f'Parsing the complex {structure_id} failed: {traceback.format_exc()}')
+            continue
+        if info is None:
+            config.errorlog.add_warning(f'No mmCIF found for {structure_id}')
             continue
 
-        (interaction_partners, chain_type_map, _, atom_count, _, _, parse_times, seq_res_maps, _, _, seqs) = parse_out
-        if model_path == 'complex_homo':
-            homomer_dict = {'A' : set(['A','B']), 'B': set(['A','B'])}
-            resolution = 2.0
-            chain_names = {'A': 'I am a model', 'B': 'Also'}
-        elif model_path == 'complex_hetero':
-            homomer_dict = {'A' : set(['A']), 'B': set(['B'])}
-            resolution = 2.0
-            chain_names = {'A': 'I am a model', 'B': 'Also'}
-        elif ret_of_is_model:
-            homomer_dict = {'A' : set(['A'])}
-            resolution = 2.0
-            chain_names = {'A': 'I am a model'}
-        else:
-            resolution, homomer_dict, chain_names = pdbParser.getInfo(structure_id, config.pdb_path)
-
         if config.verbosity >= 5:
-            print(f'In parse_complexes_body: {model_path=} {ret_of_is_model=} {resolution=} {homomer_dict=}')
-        
-        if chain_names is None:
-            chain_str = ''
-        else:
-            chain_str_parts = [f'{chain}:{chain_names[chain]}' for chain in chain_names]
-            chain_str = ','.join(chain_str_parts)
+            config.logger.info(f'In parse_complexes_body: {structure_id=} {info.resolution=} {info.homomer_groups=} {len(info.chain_types)=} {len(info.chain_origins)=}')
 
-        del_list = []
-        for chain in homomer_dict:
-            if chain not in chain_type_map:
-                del_list.append(chain)
-            else:
-                del_chains = []
-                for h_chain in chain_type_map[chain]:
-                    if h_chain not in chain_type_map:
-                        del_chains.append(h_chain)
-                for h_chain in del_chains:
-                    try:
-                        homomer_dict[chain].remove(h_chain)
-                    except KeyError:
-                        pass
-        for chain in del_list:
-            del homomer_dict[chain]
+        chain_type_map = info.chain_types
+        chain_str = ','.join(f'{chain}:{name}' for chain, name in info.chain_names.items())
+        homomer_str = mmcifParser.join_chain_groups(info.homomer_groups)
 
-        used_chains = set()
-        parts = []
-        for chain in homomer_dict:
-            if chain in used_chains:
-                continue
-            part = chain
-            used_chains.add(chain)
-            for chain2 in homomer_dict[chain]:
-                if chain2 == chain:
-                    continue
-                used_chains.add(chain2)
-                part += chain2
-            parts.append(part)
-        homomer_str = ','.join(parts)
+        compl_values.append((structure_id, info.resolution, chain_str, homomer_str, pack(chain_type_map), pack(info.chain_origins)))
+        compl_iap[structure_id] = info.interaction_partners
+        results.append((structure_id, info.atom_count, chain_type_map, info.chain_origins))
 
-        compl_values.append((structure_id, resolution, chain_str, homomer_str, pack(chain_type_map)))
-        
-        compl_iap[structure_id] = interaction_partners
-
-        results.append((structure_id, atom_count, chain_type_map))
-
-        for chain in chain_type_map:
-            chain_type: str = chain_type_map[chain]
-            if chain_type == 'Protein':
-                
-                if structure_id not in structure_insertion_dict:
-                    structure_insertion_dict[structure_id] = {}
-                
-                if chain in homomer_dict:
-                    if isinstance(homomer_dict[chain], set):
-                        homomers = ''.join(homomer_dict[chain])
-                else:
-                    homomers = chain
-                if homomers[:2] == 'I ':
-                    homomers = chain
-                structure_insertion_dict[structure_id][chain] = ((seq_res_maps[chain], seqs[chain]), homomers)
+        homomers_of_chain = {chain: group for group in info.homomer_groups for chain in group}
+        for chain, (seq_res_map, seq) in info.protein_chains.items():
+            if structure_id not in structure_insertion_dict:
+                structure_insertion_dict[structure_id] = {}
+            homomers = mmcifParser.join_chains(homomers_of_chain.get(chain, [chain]))
+            structure_insertion_dict[structure_id][chain] = ((seq_res_map, seq), homomers)
 
     compl_id_struct_id_tuples = remote_insert_complexes(config, compl_values, compl_iap, ligand_dump)
 
     compl_id_res_dict = {struct_id: (compl_db_id, resolution) for compl_db_id, struct_id, resolution in compl_id_struct_id_tuples}
 
-    #compl_id_store = ray.put(compl_id_struct_id_tuples)
     struct_db_id_list: list[list[tuple[int, str, str]]] = database.remoteInsertStructures(config, structure_insertion_dict, compl_id_res_dict)
     return struct_db_id_list, results, compl_id_struct_id_tuples
 
@@ -3000,6 +3204,29 @@ def core(
                 f'(delta from core start: {delta:+.0f} MiB){_object_store_note()}'
             )
 
+    # Before any annotation or classification task gets the config: both write the columns of
+    # the ranked interacting positions only when the database has them.
+    config.position_interactions_enabled = (
+        config.compute_position_interactions and repairDB.has_position_interaction_columns(config))
+    # Before any alignment task gets the config: align() appends the method and the LoLalign
+    # scores to its rows only when the database has their columns.
+    config.structural_alignment_columns_enabled = repairDB.has_structural_alignment_columns(config)
+    # Before any classification task gets the config: they store the redundancy clusters only when
+    # the database has their column.
+    config.redundancy_clusters_column_enabled = repairDB.has_redundancy_clusters_column(config)
+    if not config.redundancy_clusters_column_enabled and redundancy.clustering_enabled(config) and config.verbosity >= 1:
+        config.logger.warning(
+            'Redundancy clusters are not stored and no .nr.tsv alignments written: the database lacks '
+            'Protein.Redundancy_Clusters (structman/scripts/add_redundancy_clusters.sql adds it)')
+    if not config.structural_alignment_columns_enabled and config.alignment_method == 'lolalign' and config.verbosity >= 1:
+        config.logger.warning(
+            'LoLalign scores are not stored: the database lacks their columns '
+            '(structman/scripts/add_structural_alignment_columns.sql adds them)')
+    if config.compute_position_interactions and not config.position_interactions_enabled and config.verbosity >= 1:
+        config.logger.warning(
+            'Ranked interacting positions skipped: the database lacks their columns '
+            '(structman/scripts/add_position_interactions.sql adds them)')
+
     try:
         # Before protCheck: its sequence deduplication only places proteins that have one.
         fetch_missing_sequences(proteins, config)
@@ -3063,7 +3290,18 @@ def core(
         _rss_log('after insertMultiMutations')
 
         if config.verbosity >= 1:
-            config.logger.info(f"Before add_protein_infos {config.afdb=}")
+            # The model databases the structures are read from (afdb_retrieval,
+            # structure_source); config.afdb itself is only the legacy name they derive from.
+            from structman.lib import structure_source
+            from structman.lib.database import afdb_retrieval
+            model_databases = ' '.join(
+                f'{resource}={afdb_retrieval.model_database_name(resource, config)}'
+                for resource in ('afdb', 'afdb_homo', 'afdb_hetero'))
+            complex_models = (structure_source.complex_model_mmcif_folder(config)
+                              if getattr(config, 'complex_model_db_path', None) else None)
+            from structman.lib import afdb_online
+            config.logger.info(f"Before add_protein_infos; model databases: {model_databases} complex_models={complex_models} "
+                               f"afdb_online={afdb_online.enabled(config)} structure_cache={getattr(config, 'structure_cache_path', None)}")
 
         add_protein_infos(proteins, config)
 
@@ -3072,7 +3310,11 @@ def core(
             config.logger.info(f"Time for add_protein_infos: {t6 - t5}")
         _rss_log('after add_protein_infos')
 
-        indel_analysis_follow_up = len(proteins.indels) > 0 and not config.skip_indel_analysis
+        # The structural indel analysis (indel_analysis.py) works on the PDB format analysis
+        # and is not part of the mmCIF pipeline. Indel mutant proteins are still annotated
+        # like any protein; only the follow-up, which keeps the Proteins object alive after
+        # paraAnnotate for it, is off.
+        indel_analysis_follow_up = False
 
         # read_only keeps only proteins that are already stored - protCheck deletes the
         # rest - so MMseqs2.search returns None ("all proteins are stored already") and
@@ -3119,13 +3361,7 @@ def core(
                 config.logger.info(f"Time for paraAnnotate: {t9 - t8}")
             _rss_log('after paraAnnotate')
 
-        if not config.skip_indel_analysis:
-            #indel_analysis.para_indel_analysis(proteins, config)
-            ...
-
         t10 = time.time()
-        if config.verbosity >= 2:
-            config.logger.info(f"Time for indel analysis: {t10 - t9}")
 
         proteins.deconstruct()
         del proteins
@@ -3197,6 +3433,30 @@ def core(
     return amount_of_structures		
 
 
+def check_search_mode(config: Config) -> None:
+    """Set config.search_mode_column_enabled and log the search mode. protCheck keeps the proteins
+    of the modes apart by Protein.Search_Mode; without the column every stored protein counts as
+    deep, so only deep runs may use the database (RuntimeError otherwise)."""
+    config.search_mode_column_enabled = repairDB.has_search_mode_column(config)
+    if not config.search_mode_column_enabled and config.search_mode != LEGACY_SEARCH_MODE:
+        message = (
+            f'Search mode {config.search_mode} needs the column Protein.Search_Mode, which keeps the proteins '
+            f'of the modes apart; the database lacks it (structman/scripts/add_search_mode.sql adds it). '
+            f'Without it only --mode {LEGACY_SEARCH_MODE} can run.')
+        config.logger.error(message)
+        raise RuntimeError(message)
+    if config.verbosity >= 1:
+        config.logger.info(f'Search mode: {config.search_mode_summary()}')
+        if not config.search_mode_column_enabled:
+            config.logger.warning(
+                'The database lacks Protein.Search_Mode (structman/scripts/add_search_mode.sql adds it): '
+                'all stored proteins count as deep')
+        if config.overridden_mode_keys:
+            config.logger.warning(
+                f'The config sets {", ".join(config.overridden_mode_keys)}; the search mode '
+                f'{config.search_mode} overrides them')
+
+
 def main(filename: str, config: Config):
     # main function takes another argument custom db, default is False
     mrna_fasta = config.mrna_fasta
@@ -3212,6 +3472,7 @@ def main(filename: str, config: Config):
         config.logger.info(describe_running())
 
     config.errorlog.start(filename, config.outfolder)
+    check_search_mode(config)
 
     t0 = time.time()
     # Labels the rows this run writes into tables shared with other runs, such as the
@@ -3346,9 +3607,7 @@ def main(filename: str, config: Config):
             tc0 = time.time()
             config.indels_given_by_input = (len(indels) > 0)
             # Snapshot open FDs *before* this chunk so kill_overhead_sockets only
-            # closes sockets that appeared and leaked *within* this chunk, never
-            # Ray's persistent RPC connections from earlier chunks.
-            ray_up_at_snapshot = ray.is_initialized()
+            # closes sockets that appeared and leaked *within* this chunk.
             if sys.platform.startswith('linux'):
                 save_ids = kill_overhead_sockets(save_ids=None)
 
@@ -3396,23 +3655,25 @@ def main(filename: str, config: Config):
                 except:
                     pass
 
-            # A small input defers its ray cold start into core(), where
-            # resolve_deferred_ray_init runs it right after protCheck - which is *after*
-            # the snapshot above. Ray's sockets are then absent from save_ids and would
-            # be closed here as if they had leaked, leaving the cluster on dead file
-            # descriptors: the RPC layer starts reporting EBADF and the freed fd numbers
-            # get recycled under files the output stage has already opened.
+            # Never while ray is up. Ray opens new connections throughout a chunk - to
+            # every worker the driver leases, not only at start up - and they look like
+            # any leaked socket in /proc/self/fd. Closing them leaves the cluster on dead
+            # file descriptors: the RPC layer reports EBADF, ray declares the workers
+            # failed and retries their tasks, and the freed fd numbers get recycled under
+            # files the output stage opens. Ray stays up into the output stage, so that
+            # is where it hits: a run whose cluster was up before the snapshot lost 81
+            # connections here and ~70 of its output group tasks were retried.
             #
-            # Skipping this one round is enough. The next chunk snapshots with ray
-            # already up, so its sockets are protected and cleaning resumes.
-            ray_started_in_chunk = (not ray_up_at_snapshot) and ray.is_initialized()
-
-            if sys.platform.startswith('linux') and not ray_started_in_chunk:
+            # Guarding only on ray having been started inside the chunk (the deferred
+            # cold start of a small input) was not enough for exactly that reason.
+            if sys.platform.startswith('linux') and not ray.is_initialized():
                 kill_overhead_sockets(save_ids=save_ids)
-            elif ray_started_in_chunk and config.verbosity >= 2:
+            elif sys.platform.startswith('linux') and config.verbosity >= 2:
+                new_sockets = [fd for fd, path in list_fds().items()
+                               if str(fd) not in save_ids and path is not None and path.startswith('socket')]
                 config.logger.info(
-                    'Ray was started inside this chunk, skipping the socket cleanup so '
-                    'its connections are not closed as leaks'
+                    f'Ray is up, leaving the {len(new_sockets)} sockets opened in this chunk '
+                    'open (ray\'s own cannot be told apart from leaked ones)'
                 )
 
             if config.verbosity >= 3:

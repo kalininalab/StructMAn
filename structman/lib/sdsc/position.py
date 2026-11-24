@@ -8,16 +8,14 @@ class Position(Slotted_obj):
         'pos',                      'wt_aa',        'mut_aas',
         'pos_tags',                 'stored',       'database_id',
         'pdb_res_nr',               'checked',      'mappings',
-        'recommended_structure',    'session_less', 'microminer_features',
-        'packed_res_recommends'
+        'recommended_structure',    'session_less', 'packed_res_recommends'
         ]
 
     slot_mask = [
         True, True, True,
         True, True, True,
         True, True, False,
-        True, True, False,
-        False
+        True, True, False
     ]
 
     def __init__(self, pos=0, wt_aa='X', mut_aas=set(), tags = None, mut_tags_map={}, pdb_res_nr=None,
@@ -43,7 +41,6 @@ class Position(Slotted_obj):
         self.checked = checked  # Flag for sanity checks
         self.recommended_structure = recommended_structure
         self.session_less = session_less
-        self.microminer_features = None
 
     def deconstruct(self, completely = False):
         try:

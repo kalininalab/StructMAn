@@ -1,5 +1,7 @@
+import getpass
 import os
 import random
+import tempfile
 import sys
 import time
 import configparser
@@ -9,6 +11,8 @@ import subprocess
 import sqlite3
 import logging
 
+import numpy as np
+
 import structman.base_utils.mysql_driver as MySQLdb
 import ray
 
@@ -17,7 +21,6 @@ from structman.lib import repairDB
 from structman.settings import (
     PDB_SYNC_SCRIPT,
     STRUCTMAN_DB_SQL,
-    STRUCTMAN_DB_SQLITE,
     UNIPROT_DB_SQL,
     RINERATOR_DIR,
     RINERATOR_PATH,
@@ -25,11 +28,44 @@ from structman.settings import (
     RESOURCES_DIR
     )
 
+# Seconds a connection to the local SQLite database waits for a lock held by another process.
+SQLITE_TIMEOUT = 600
+
+# sqlite3 has no adapter for numpy scalars and binds them, through the buffer protocol, as BLOBs:
+# 'Structure_Id BETWEEN ? AND ?' with numpy bounds then matches no row, without an error. The MySQL
+# drivers pass them on as numbers.
+for _numpy_type in (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64):
+    sqlite3.register_adapter(_numpy_type, int)
+for _numpy_type in (np.float16, np.float32, np.float64):
+    sqlite3.register_adapter(_numpy_type, float)
+sqlite3.register_adapter(np.bool_, int)
+
+# The search modes (config key mode, --mode): depth of the hit expansion (foldseek/expansion.py).
+# The kept hits of the proteins with a query model are clustered, the cluster heads searched with
+# foldseek against the foldseek DBs (structman update foldseek_db), and the new structures aligned
+# in a second round. expansion_max_seqs is foldseek's --max-seqs per head; per protein and DB at
+# most expansion_max_new_hits_per_db new hits are taken, the best (probability, bit score). The mode
+# changes a protein's annotations, so each mode stores its proteins separately (Protein.Search_Mode).
+SEARCH_MODES = {
+    'fast': {'expand_hits': False, 'expansion_max_seqs': 1000, 'expansion_max_new_hits_per_db': 2000},
+    'balanced': {'expand_hits': True, 'expansion_max_seqs': 300, 'expansion_max_new_hits_per_db': 500},
+    'deep': {'expand_hits': True, 'expansion_max_seqs': 1000, 'expansion_max_new_hits_per_db': 2000},
+}
+DEFAULT_SEARCH_MODE = 'balanced'
+# Protein rows stored before the modes existed (Search_Mode NULL) were computed with these settings.
+LEGACY_SEARCH_MODE = 'deep'
+
+
+def output_name(name: str, search_mode: str) -> str:
+    """<name>_<search mode>: the stem of a run's output files and folders, so the outputs of the
+    modes for the same input sit side by side instead of overwriting each other."""
+    return f'{name}_{search_mode}'
+
 
 class Config:
     def __init__(self, config_path, num_of_cores=1, output_path='', basic_util_mode=False, configure_mode=False, local_db = None, db_mode = None,
                  util_mode=False, output_util=False, external_call=True, verbosity=None, dbname = None, force_db_name = None,
-                 print_all_errors=False, print_all_warns=False, restartlog=False, compute_ppi = True):
+                 print_all_errors=False, print_all_warns=False, restartlog=False):
         self.prog_start_time = time.time()
         # read config file, auto add section header so old config files work
         self.config_parser_obj = configparser.ConfigParser()
@@ -69,6 +105,9 @@ class Config:
             self.local_db_path = cfg.get('local_db_path', fallback = None)
         else:
             self.local_db_path = local_db
+        if self.db_address == '-':
+            # Absolute: ray workers do not share the working directory of the driver.
+            self.local_db_path = os.path.abspath(self.local_db_path or 'local_structman_database.db')
 
         self.ignore_local_mapping_db = False
         self.ray_local_mode = False
@@ -87,7 +126,6 @@ class Config:
         self.rare_residues = set()
 
         self.model_indel_structures = cfg.getboolean('model_indel_structures', fallback=False)
-        self.force_modelling = cfg.getboolean('force_modelling', fallback = False)
 
         self.verbosity = cfg.getint('verbosity', fallback=1)
 
@@ -136,6 +174,9 @@ class Config:
         # transient, so it is worth waiting it out rather than failing the task.
         self.db_connection_trials = cfg.getint('db_connection_trials', fallback=12)
         self.db_connection_max_backoff = cfg.getfloat('db_connection_max_backoff', fallback=5.0)
+        # Model reads (afdb_retrieval.get_model_row and get_model_mmcifs) that may run at once;
+        # 0: automatic (afdb_retrieval.model_select_slots).
+        self.model_select_sql_connections = cfg.getint('model_select_sql_connections', fallback=0)
 
         self.option_res_thresh = cfg.getfloat('res_thresh', fallback=4.5)
         self.option_ral_thresh = cfg.getfloat('cov_thresh', fallback=0.5)
@@ -169,6 +210,13 @@ class Config:
         self.afdb_homo = cfg.get('afdb_homo', fallback=None)
         self.afdb_hetero_mmseqs_path = cfg.get('afdb_hetero_mmseqs_path', fallback=None)
         self.afdb_homo_mmseqs_path = cfg.get('afdb_homo_mmseqs_path', fallback=None)
+        # mmCIF versions with rin_engine RINs (structman update model_dbs); default <name>_mmcif.
+        self.afdb_mmcif = cfg.get('afdb_mmcif', fallback=None)
+        self.afdb_homo_mmcif = cfg.get('afdb_homo_mmcif', fallback=None)
+        self.afdb_hetero_mmcif = cfg.get('afdb_hetero_mmcif', fallback=None)
+        # SQL connections the model DB build (structman update model_dbs) may hold at once;
+        # 0: automatic, at most 16 and a quarter of the server's max_connections.
+        self.model_dbs_sql_connections = cfg.getint('model_dbs_sql_connections', fallback=0)
 
         if not is_alphafold_db_valid(self) and self.afdb is None:
             self.model_db_active = False
@@ -176,6 +224,89 @@ class Config:
         self.read_only_mode = cfg.getboolean('read_only_mode', fallback=False)
         self.read_hybrid_mode = cfg.getboolean('read_hybrid_mode', fallback=False)
         self.fast_pdb_annotation = cfg.getboolean('fast_pdb_annotation', fallback=False)
+
+        # Ranked interacting positions (lib/position_interactions.py). The pipeline reads
+        # position_interactions_enabled, which serializedPipeline.core sets once it knows the
+        # database has the columns (repairDB.has_position_interaction_columns).
+        self.compute_position_interactions = cfg.getboolean('compute_position_interactions', fallback=True)
+        self.position_interaction_max = max(1, cfg.getint('position_interaction_max', fallback=20))
+        # --local_features N: also write .expanded_features_N.tsv (output/interacting_positions.py).
+        self.local_features = max(0, cfg.getint('local_features', fallback=0))
+        self.position_interactions_enabled = False
+
+        # Alignment of the input proteins to their hits (foldseek/lolalign_stage.py): 'lolalign'
+        # aligns structures, with the protein's AlphaFold model (or its own PDB chain) standing in
+        # for it; 'nw' is the sequence alignment of globalAlignment. lolalign needs a foldseek
+        # master build (foldseek_path) and falls back to nw without one.
+        self.alignment_method = cfg.get('alignment_method', fallback='lolalign').strip().lower()
+        if self.alignment_method not in ('lolalign', 'nw'):
+            raise ValueError(f'alignment_method must be lolalign or nw, not {self.alignment_method!r}')
+        self.foldseek_path = cfg.get('foldseek_path', fallback='foldseek')
+        # A non-identical AlphaFold hit stands in for the protein when the sequence alignment onto
+        # it reaches this identity and covers this fraction of the protein's positions.
+        self.query_model_min_seq_id = cfg.getfloat('query_model_min_seq_id', fallback=0.9)
+        if self.query_model_min_seq_id > 1.0:
+            self.query_model_min_seq_id *= 0.01
+        self.query_model_min_coverage = cfg.getfloat('query_model_min_coverage', fallback=0.8)
+        if self.query_model_min_coverage > 1.0:
+            self.query_model_min_coverage *= 0.01
+        self.lolalign_multidomain = cfg.getint('lolalign_multidomain', fallback=1)
+        # LoLalign rows are kept when LoLalign's homology probability reaches this, whatever their
+        # sequence identity; seq_thresh applies to the sequence alignments only.
+        self.lolalign_min_prob = cfg.getfloat('lolalign_min_prob', fallback=0.5)
+        # Memory LoLalign's threads may take together (0: half of the system's); each thread
+        # holds 16 * L^2 bytes, L the longest chain of its length bin.
+        self.foldseek_memory_gb = cfg.getfloat('foldseek_memory_gb', fallback=0.0)
+        self.lolalign_length_bins = [
+            int(edge) for edge in cfg.get('lolalign_length_bins', fallback='1000,3000').split(',') if edge.strip()]
+        # Hits that are in the foldseek DBs (structman update foldseek_db) are taken from there instead of
+        # being written out and turned into a foldseek DB of the run (lolalign_stage.persistent_targets).
+        self.lolalign_persistent_dbs = cfg.getboolean('lolalign_persistent_dbs', fallback=True)
+        # Hit expansion (lolalign only): expand_hits, expansion_max_seqs and expansion_max_new_hits_per_db
+        # come from the search mode (SEARCH_MODES); the config file's values of them are ignored.
+        self.overridden_mode_keys = sorted(key for key in SEARCH_MODES[DEFAULT_SEARCH_MODE] if key in cfg)
+        self.set_search_mode(cfg.get('mode', fallback=DEFAULT_SEARCH_MODE))
+        # Set by serializedPipeline.core (repairDB.has_search_mode_column).
+        self.search_mode_column_enabled = False
+        # Set by database.session_search_mode_enabled, on the first session lookup.
+        self.session_search_mode_enabled = None
+        # Set by database.session_input_ids_enabled, on the first session row insert or read.
+        self.session_input_ids_enabled = None
+        # Homology models (modelling.py): proteins without an identical structure get a MODELLER model
+        # of themselves as query structure, from their hits of at least model_template_min_seq_id
+        # identity, if those cover model_min_coverage of the input (covered positions plus internal
+        # gaps of up to model_max_gap). Inputs over 2700 residues are modelled in windows of
+        # model_window residues every model_window_step.
+        self.homology_models = cfg.getboolean('homology_models', fallback=True)
+        self.model_template_min_seq_id = cfg.getfloat('model_template_min_seq_id', fallback=0.4)
+        if self.model_template_min_seq_id > 1.0:
+            self.model_template_min_seq_id *= 0.01
+        self.model_min_coverage = cfg.getfloat('model_min_coverage', fallback=0.5)
+        if self.model_min_coverage > 1.0:
+            self.model_min_coverage *= 0.01
+        self.model_max_gap = cfg.getint('model_max_gap', fallback=10)
+        self.model_window = cfg.getint('model_window', fallback=1400)
+        self.model_window_step = cfg.getint('model_window_step', fallback=200)
+        self.model_timeout = cfg.getint('model_timeout', fallback=1800)
+        # Set by lolalign_stage.prepare for the run's models (structure_source.KIND_HOMOLOGY_MODEL).
+        self.homology_model_folder = None
+        self.cluster_min_seq_id = cfg.getfloat('cluster_min_seq_id', fallback=0.5)
+        self.cluster_coverage = cfg.getfloat('cluster_coverage', fallback=0.8)
+        self.expansion_min_prob = cfg.getfloat('expansion_min_prob', fallback=0.5)
+        # 0: no cap; every new hit (the AlphaFold monomers reduced for redundancy) is taken.
+        self.expansion_max_new_hits = cfg.getint('expansion_max_new_hits', fallback=0)
+        # The AlphaFold monomer and homodimer hits of the expansion are clustered at these thresholds,
+        # per DB, with the protein's own hits of it; a protein gets its best model of each cluster
+        # without one.
+        self.expansion_afdb_cluster_min_seq_id = cfg.getfloat('expansion_afdb_cluster_min_seq_id', fallback=0.95)
+        if self.expansion_afdb_cluster_min_seq_id > 1.0:
+            self.expansion_afdb_cluster_min_seq_id *= 0.01
+        self.expansion_afdb_cluster_coverage = cfg.getfloat('expansion_afdb_cluster_coverage', fallback=0.8)
+        # The MMseqs2 search keeps up to this many AlphaFold monomer and homodimer hits per protein,
+        # reduced to one per cluster at the two thresholds above (MMseqs2.reduce_model_hits).
+        self.afdb_search_max_hits = cfg.getint('afdb_search_max_hits', fallback=100)
+        # Set by serializedPipeline.core (repairDB.has_structural_alignment_columns).
+        self.structural_alignment_columns_enabled = False
 
         self.annovar_path = cfg.get('annovar_path', fallback='')
         self.dssp_path = cfg.get('dssp_path', fallback = '')
@@ -206,21 +337,14 @@ class Config:
         self.fetch_alignments = cfg.getboolean('fetch_alignments', fallback=False)
         self.overwrite_incorrect_wt_aa = cfg.getboolean('overwrite_incorrect_wt_aa', fallback=False)
 
-        self.microminer_exe = cfg.get('microminer_exe', fallback = '')
-        self.microminer_db = cfg.get('microminer_db', fallback = '')
-        self.microminer_identity = cfg.getfloat('microminer_identity', fallback = 0.6)
-        self.microminer_kmer_matching_rate = cfg.getfloat('microminer_kmer_matching_rate', fallback = 0.4)
-        self.microminer_fragment_length = cfg.getint('microminer_fragment_length', fallback=8)
-        self.microminer_k = cfg.getint('microminer_k', fallback=7)
-        self.update_microminer_active = cfg.getboolean('update_microminer_active', fallback=False)
-
         self.condition_1_tag = None
         self.condition_2_tag = None
 
         self.pdb_sync_script = cfg.get('pdb_sync_script', fallback=PDB_SYNC_SCRIPT)
 
         self.database_source_path = cfg.get('database_source_path', fallback=STRUCTMAN_DB_SQL)
-        self.sqlite_database_source_path = cfg.get('sqlite_database_source_path', fallback=STRUCTMAN_DB_SQLITE)        
+        # None: the translation of database_source_path (lib/database/sqlite_schema.py).
+        self.sqlite_database_source_path = cfg.get('sqlite_database_source_path', fallback=None)        
         self.mapping_db_source_path = cfg.get('mapping_db_source_path', fallback=UNIPROT_DB_SQL)
         self.ensembl_server = "https://rest.ensembl.org"
 
@@ -229,11 +353,22 @@ class Config:
         os.environ["REDUCE_HET_DICT"] = REDUCE_HET_DICT
 
         self.mmseqs_tmp_folder = cfg.get('mmseqs_tmp_folder')
+        if not self.mmseqs_tmp_folder:
+            # Per user: the lock files and search folders in it must not clash with another user's.
+            self.mmseqs_tmp_folder = os.path.join(tempfile.gettempdir(), f'structman_{getpass.getuser()}')
+            os.makedirs(self.mmseqs_tmp_folder, exist_ok = True)
         self.tmp_folder = self.mmseqs_tmp_folder
+
+        # Structures downloaded because there is no local copy (PDB assemblies, AlphaFold models)
+        # and the RINs computed from them (lib/structure_cache.py); empty = no cache.
+        self.structure_cache_path = cfg.get('structure_cache_path', fallback = os.path.join(self.tmp_folder, 'structure_cache'))
+        # Without an afdb SQL database: AlphaFold monomers from the AlphaFold DB API (lib/afdb_online.py).
+        self.afdb_online = cfg.getboolean('afdb_online', fallback = True)
+        # Folder or URL of the data release (scripts/dataRelease.py); empty: the Zenodo record of the package.
+        self.data_release_url = cfg.get('data_release_url', fallback = None) or None
 
         self.fasta_input = cfg.getboolean('fasta_input', fallback=False)
 
-        self.compute_ppi = compute_ppi
         self.isolate_ppi = False
 
         # How many of a protein's structure annotations take part in the interface
@@ -421,10 +556,28 @@ class Config:
 
         # Annotations whose residue data one para_classify batch decodes. The whole of a
         # heavy whole-PDB protein reaches 8.6 GiB, which is what held classification to
-        # ~70 of 255 cores; a batch of a thousand structures is about 150 MB. Lower it if
-        # a task still peaks too high, raise it if the per-batch python overhead shows up
-        # (the position loop runs once per batch).
+        # ~70 of 255 cores; a batch of a thousand structures was about 150 MB with the
+        # 780-byte residue rows of the PDB format pipeline, about 560 MB with the 2924-byte
+        # rows of the 672-value RIN profile. Lower it if a task still peaks too high, raise
+        # it if the per-batch python overhead shows up (the position loop runs once per batch).
         self.classification_batch_size = cfg.getint('classification_batch_size', fallback=1000)
+
+        # Redundancy clusters of a protein's structures (lib/redundancy.py): same MMseqs2 sequence
+        # cluster (redundancy_min_seq_id / redundancy_coverage) and same interaction context
+        # (partner chains' clusters, nucleic acid / peptide chains, non-boring ligands); chains of
+        # one complex in one cluster stay together only if their interfaces with each other overlap
+        # (Jaccard over the input positions >= homomer_symmetry_min_jaccard). With
+        # reduce_position_redundancy each position aggregates one structure per cluster, the best
+        # covering it. alignments/<protein>.nr.tsv lists the cluster heads. redundancy_min_seq_id=0
+        # switches the clustering off. Redundancy_clusters_column_enabled is set by
+        # serializedPipeline.core (repairDB.has_redundancy_clusters_column).
+        self.redundancy_min_seq_id = cfg.getfloat('redundancy_min_seq_id', fallback=0.95)
+        if self.redundancy_min_seq_id > 1.0:
+            self.redundancy_min_seq_id *= 0.01
+        self.redundancy_coverage = cfg.getfloat('redundancy_coverage', fallback=0.8)
+        self.homomer_symmetry_min_jaccard = cfg.getfloat('homomer_symmetry_min_jaccard', fallback=0.8)
+        self.reduce_position_redundancy = cfg.getboolean('reduce_position_redundancy', fallback=True)
+        self.redundancy_clusters_column_enabled = False
 
         # Smallest reservation of a para_classify task, in GiB: the worker's fixed cost -
         # interpreter, imports, numba, the decode cache - which every task pays afresh, since
@@ -449,8 +602,12 @@ class Config:
         # tasks whose peaks do not coincide, and the cgroup backstop covers the per-task tail
         # (p95 of actual/fitted is 1.6).
         #
-        # Per annotated structure, in MB: its decoded residue matrix.
-        self.classification_mb_per_annotation = cfg.getfloat('classification_mb_per_annotation', fallback=0.19)
+        # Per annotated structure, in MB: its decoded residue matrix. The fit (0.19) was made on
+        # the 780-byte residue rows of the PDB format pipeline; the rows are 2924 bytes since the
+        # 672-value RIN profile, so the prior is scaled by that ratio until the first
+        # verbosity-4 run on the mmCIF pipeline gives a new fit (classification_gib_per_mcost
+        # below wants the same).
+        self.classification_mb_per_annotation = cfg.getfloat('classification_mb_per_annotation', fallback=0.71)
 
         # Per interface chain, in MB: one chain's combined_keys (int64) and scores
         # (float32) entries.
@@ -494,14 +651,18 @@ class Config:
         if self.test_low_mem_system:
             self.gigs_of_ram = 8
         if self.low_mem_system:
-            self.chunksize = int(min([500, max([((self.gigs_of_ram * 40) // self.proc_n) - 120, 60 // self.proc_n, 1])]))
+            ram_based_chunksize = int(min([500, max([((self.gigs_of_ram * 40) // self.proc_n) - 120, 60 // self.proc_n, 1])]))
         else:
-            self.chunksize = int(min([1500, max([((self.gigs_of_ram * 100) // self.proc_n) - 60, 120 // self.proc_n, 1])]))
+            ram_based_chunksize = int(min([1500, max([((self.gigs_of_ram * 100) // self.proc_n) - 60, 120 // self.proc_n, 1])]))
 
         # RAM-based per-task size, kept separate from self.chunksize so a user-supplied --chunksize
         # (which only controls how much gets read per outer batch) can't inflate the memory footprint
         # of any single concurrently-running Ray task.
-        self.safe_task_chunksize = self.chunksize
+        self.safe_task_chunksize = ram_based_chunksize
+        # Proteins per pipeline chunk: ten times the per-task size. Fewer chunks means fewer passes of
+        # the per-chunk stages (search, LoLalign, hit expansion, annotation set-up), which pay off with
+        # every protein more; the task-level memory stays bounded by safe_task_chunksize.
+        self.chunksize = 10 * ram_based_chunksize
 
         if not util_mode:
             if not external_call and not os.path.exists(self.outfolder):
@@ -588,6 +749,8 @@ class Config:
             elif self.db_address == '-':
                 self.main_db_is_set = True
                 self.max_package_size = sqlite_max_package_size
+                if db_mode != 'create' and os.path.exists(self.local_db_path):
+                    repairDB.check_structman_version(self)
 
 
         else:
@@ -609,24 +772,33 @@ class Config:
             except:
                 pass
 
+    def set_search_mode(self, mode: str) -> None:
+        """Set the search mode and the expansion settings of its preset (SEARCH_MODES)."""
+        mode = mode.strip().lower()
+        if mode not in SEARCH_MODES:
+            raise ValueError(f'mode must be one of {", ".join(SEARCH_MODES)}, not {mode!r}')
+        self.search_mode = mode
+        for key, value in SEARCH_MODES[mode].items():
+            setattr(self, key, value)
+
+    def search_mode_summary(self) -> str:
+        if not self.expand_hits:
+            return f'{self.search_mode} (no hit expansion)'
+        return (f'{self.search_mode} (hit expansion: expansion_max_seqs {self.expansion_max_seqs}, '
+                f'expansion_max_new_hits_per_db {self.expansion_max_new_hits_per_db})')
+
     @property
     def ppi_data_available(self) -> bool:
         """Whether the PPI tables can actually hold data for this run.
 
-        compute_ppi alone is not enough to decide that. fast_pdb_annotation skips
-        getBackmaps, so aggregation skips the whole interface block that fills
-        Interface, RS_Position_Interface and Protein_Protein_Interaction_N (see
-        aggregation.para_classify). The output stage used to test compute_ppi on its
-        own and then select those tables anyway - against position id sets that in a
-        whole-PDB run are hundreds of millions of ids wide, for results that could
-        only ever be empty.
-
-        compute_ppi cannot simply be cleared for fast runs instead: it is forced back
-        on by repairDB.check_structman_version whenever the database reports the PPI
-        feature, and that runs during __init__, before structman_main gets to apply
-        fast_pdb_annotation. So the two flags are combined here, at use time.
+        fast_pdb_annotation skips getBackmaps, so aggregation skips the whole
+        interface block that fills Interface, RS_Position_Interface and
+        Protein_Protein_Interaction_N (see aggregation.para_classify). The output stage
+        would otherwise select those tables against position id sets that in a
+        whole-PDB run are hundreds of millions of ids wide, for results that could only
+        ever be empty.
         """
-        return self.compute_ppi and not self.fast_pdb_annotation
+        return not self.fast_pdb_annotation
 
     def check_mapping_db(self):
         # Check for mapping DB instance
@@ -644,12 +816,13 @@ class Config:
             if self.local_db_path is None:
                 self.local_db_path = os.path.abspath('local_structman_database.db')
             if not os.path.exists(self.local_db_path):
-                [e, f, g] = sys.exc_info()
-                g = traceback.format_exc()
-                print(f'Database server connection not configured and provided local database path not found. Creating a new local database here:\n{self.local_db_path}\n{e}\n{f}\n{g}')
-                db = sqlite3.connect(self.local_db_path)
-            else:
-                db = sqlite3.connect(self.local_db_path)
+                # sqlite3.connect would create an empty file, which has no tables and then
+                # blocks 'structman database create'.
+                raise FileNotFoundError(
+                    f'The local database {self.local_db_path} does not exist. Create it with "structman database create".')
+            # Ray workers write to the same file; the FileLocks of insert/update serialize the
+            # writers of one table, the timeout waits out those of the others.
+            db = sqlite3.connect(self.local_db_path, timeout = SQLITE_TIMEOUT)
             cursor = db.cursor()
             return db, cursor
 

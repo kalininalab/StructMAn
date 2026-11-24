@@ -14,9 +14,10 @@ from structman.base_utils.base_utils import (
     is_alphafold_model, struct_id_to_bin_nr, add_to_times, print_times,
     reset_logger_for_remotes, sequence_hash
     )
-from structman.base_utils.config_class import Config
+from structman.base_utils.config_class import Config, LEGACY_SEARCH_MODE
 from structman.base_utils import ray_utils
 from structman.base_utils.ray_utils import ray_init, parallel_db_access
+from structman.lib import mmcifParser
 from structman.lib import serializedPipeline
 from structman.lib import uniprot
 from structman.lib.lib_utils import fetch_msa
@@ -123,6 +124,22 @@ PROTEIN_IDENTITY_COLUMNS = [
     'Protein_Id', 'Primary_Protein_Id', 'Sequence', 'Sequence_Hash',
     'Uniprot_Ac', 'Uniprot_Id', 'RefSeq_Ids', 'Ensembl_Ids', 'PDB_Ids', 'Other_Ids',
 ]
+
+
+
+def protein_identity_columns(config: Config) -> list[str]:
+    """PROTEIN_IDENTITY_COLUMNS, with Search_Mode appended when the database has it."""
+    if getattr(config, 'search_mode_column_enabled', False):
+        return PROTEIN_IDENTITY_COLUMNS + ['Search_Mode']
+    return PROTEIN_IDENTITY_COLUMNS
+
+
+def stored_search_mode(row) -> str:
+    """The search mode of a protein_identity_columns row; rows of before the modes count as deep."""
+    if len(row) <= len(PROTEIN_IDENTITY_COLUMNS) or row[len(PROTEIN_IDENTITY_COLUMNS)] is None:
+        return LEGACY_SEARCH_MODE
+    return row[len(PROTEIN_IDENTITY_COLUMNS)]
+
 
 # Offsets of the joined identifier columns within a PROTEIN_IDENTITY_COLUMNS row.
 _IDENTIFIER_COLUMN_OFFSETS = {
@@ -562,7 +579,11 @@ def protCheck(proteins: protein_package.Proteins, genes, session_id, config: Con
     if proteins.isEmpty():
         return False
 
-    results = select(config, PROTEIN_IDENTITY_COLUMNS, 'Protein')
+    results = select(config, protein_identity_columns(config), 'Protein')
+    # Only the proteins of the run's search mode are matched: a protein stored in another mode
+    # has other annotations, so it gets a row of its own in this one.
+    search_mode = getattr(config, 'search_mode', LEGACY_SEARCH_MODE)
+    with_search_mode = getattr(config, 'search_mode_column_enabled', False)
 
     if config.verbosity >= 3:
         config.logger.info(f'Just after protCheck selection {len(proteins.protein_map)=} {len(results)=}')
@@ -587,6 +608,10 @@ def protCheck(proteins: protein_package.Proteins, genes, session_id, config: Con
         prot_id = row[1]
         stored_sequence = row[2]
 
+        max_database_id = max(max_database_id, database_id)
+        if with_search_mode and stored_search_mode(row) != search_mode:
+            continue
+
         if stored_sequence is not None and len(stored_sequence) > 0:
             stored_hash = row[3]
             if stored_hash is None:
@@ -603,8 +628,6 @@ def protCheck(proteins: protein_package.Proteins, genes, session_id, config: Con
             stored_by_identifier[identifier] = (database_id, prot_id)
 
         stored_identity_by_db_id[database_id] = stored_identifiers_by_type(row)
-
-        max_database_id = max(max_database_id, database_id)
 
         if not proteins.contains(prot_id):
             continue
@@ -749,23 +772,32 @@ def protCheck(proteins: protein_package.Proteins, genes, session_id, config: Con
                 # before protCheck, mutants built by mutate() before it too - so no row exists
                 # without one, not even for a chunk that dies right after this insert.
                 sequence = sequence_to_store(proteins[prot_id])
-                values.append((
+                row_values = (
                     gene_db_id, prot_id, joined_ac, joined_refseq, joined_u_id,
                     session_id, mut_type, mutant_positions_str,
                     joined_ensembl, joined_pdb, joined_other,
-                    sequence, sequence_hash(sequence)))
+                    sequence, sequence_hash(sequence))
+                if with_search_mode:
+                    row_values += (search_mode,)
+                values.append(row_values)
 
-            insert('Protein', [
+            insert_columns = [
                 'Gene', 'Primary_Protein_Id', 'Uniprot_Ac', 'RefSeq_Ids', 'Uniprot_Id',
                 'Original_Session', 'Mutant_Type', 'Mutant_Positions',
                 'Ensembl_Ids', 'PDB_Ids', 'Other_Ids',
-                'Sequence', 'Sequence_Hash'], values, config)
+                'Sequence', 'Sequence_Hash']
+            if with_search_mode:
+                insert_columns.append('Search_Mode')
+            insert('Protein', insert_columns, values, config)
 
             # Retrieve the Protein-Ids from the new added proteins
 
             db, cursor = config.getDB()
 
             sql = f"SELECT Protein_Id,Primary_Protein_Id FROM Protein WHERE Protein_Id > {max_database_id}"
+            # A concurrent run in another mode may insert the same primary id.
+            if with_search_mode:
+                sql += f" AND Search_Mode = '{search_mode}'"
             try:
                 cursor.execute(sql)
                 results = cursor.fetchall()
@@ -808,13 +840,19 @@ def protCheck(proteins: protein_package.Proteins, genes, session_id, config: Con
     values = []
     for prot_id in prot_ids:
         database_id = proteins.get_protein_database_id(prot_id)
-        # Every input identifier that fused onto this sequence, not just the one that
-        # happened to be first. This is what the output's Input Protein ID column shows.
-        input_id = proteins[prot_id].get_joined_input_ids()
-        if input_id is None:
-            input_id = proteins[prot_id].input_id
-        tags_str = ','.join(proteins[prot_id].tags)
-        values.append((database_id, session_id, input_id, tags_str))
+        input_tags = proteins[prot_id].get_input_tags()
+        if input_tags is not None:
+            # Fused input entries: a row each, with the entry's own tags (e.g. its function type)
+            for input_id, tags_str in session_input_rows(input_tags, None):
+                values.append((database_id, session_id, input_id, tags_str))
+        else:
+            # Every input identifier that fused onto this sequence, not just the one that
+            # happened to be first. This is what the output's Input Protein ID column shows.
+            input_id = proteins[prot_id].get_joined_input_ids()
+            if input_id is None:
+                input_id = proteins[prot_id].input_id
+            tags_str = ','.join(proteins[prot_id].tags)
+            values.append((database_id, session_id, input_id, tags_str))
         if config.isolate_ppi:
             db_id_set.add(database_id)
 
@@ -913,26 +951,35 @@ def insertMultiMutations(proteins, genes, session, config: Config):
 
         t11 = time.time()
         if config.verbosity >= 3:
-            config.logger.info(f'insertMultiMutations part 1.1: {t11-t10}')
+            config.logger.info(f'insertMultiMutations part 1.1: {t11-t10} {len(results)=}')
+
+        # The chunk's multi mutations by their SNV and indel ids, so a stored row finds its
+        # multi mutations by lookup. Comparing every stored row with every multi mutation of its
+        # wildtype was quadratic: a combinatorial DMS with 500,000 multi SAVs on one protein did
+        # not finish. Identical multi mutations (of fused input entries) share a key and a row.
+        # Compared as strings on both sides: the row holds the ids as text, and comparing
+        # that with the integer ids never matched, so every rerun stored them again.
+        multi_mutations_by_ids: dict[str, dict[tuple[frozenset[str], frozenset[str]], list]] = {}
+        for wt_prot_id, multi_mutations in proteins.multi_mutations.items():
+            by_ids = {}
+            for multi_mutation in multi_mutations:
+                key = (frozenset(str(x) for x in multi_mutation.get_snv_db_ids(proteins)),
+                       frozenset(str(x) for x in multi_mutation.get_indel_db_ids()))
+                if key not in by_ids:
+                    by_ids[key] = []
+                by_ids[key].append(multi_mutation)
+            multi_mutations_by_ids[wt_prot_id] = by_ids
 
         for row in results:
             wt_database_id = row[0]
             wt_prot_id = proteins.getU_acByDbId(wt_database_id)
-            if wt_prot_id not in proteins.multi_mutations:
+            if wt_prot_id not in multi_mutations_by_ids:
                 continue
-            # Compared as strings on both sides: the row holds the ids as text, and comparing
-            # that with the integer ids never matched, so every rerun stored them again.
-            snv_db_ids = _joined_id_set(row[2])
-            indel_db_ids = _joined_id_set(row[3])
-
-            for multi_mutation in proteins.multi_mutations[wt_prot_id]:
-                if snv_db_ids != {str(x) for x in multi_mutation.get_snv_db_ids(proteins)}:
-                    continue
-
-                if indel_db_ids != {str(x) for x in multi_mutation.get_indel_db_ids()}:
-                    continue
+            key = (frozenset(_joined_id_set(row[2])), frozenset(_joined_id_set(row[3])))
+            for multi_mutation in multi_mutations_by_ids[wt_prot_id].get(key, ()):
                 multi_mutation.database_id = row[1]
                 multi_mutation.stored = True
+        del multi_mutations_by_ids
 
         t12 = time.time()
         if config.verbosity >= 3:
@@ -1010,7 +1057,10 @@ def insertMultiMutations(proteins, genes, session, config: Config):
     if config.verbosity >= 3:
         config.logger.info(f'insertMultiMutations part 4: {t4-t3}')
 
+    with_input_ids = session_input_ids_enabled(config)
     columns = ['Multi_Mutation', 'Session', 'Tags']
+    if with_input_ids:
+        columns.append('Input_Id')
     table = 'RS_Multi_Mutation_Session'
 
     values = []
@@ -1022,7 +1072,11 @@ def insertMultiMutations(proteins, genes, session, config: Config):
                 mm_str = ','.join(multi_mutation.tags)
             else:
                 mm_str = None
-            values.append((multi_mutation.database_id, session, mm_str))
+            if with_input_ids:
+                # Identical multi mutations of fused input entries share the Multi_Mutation row, each keeps its session row
+                values.append((multi_mutation.database_id, session, mm_str, getattr(multi_mutation, 'input_id', None)))
+            else:
+                values.append((multi_mutation.database_id, session, mm_str))
 
             if proteins[wt_prot].gene is not None:
                 mut_db_id = proteins[multi_mutation.mut_prot].database_id
@@ -1372,13 +1426,25 @@ def positionCheck(proteins: protein_package.Proteins, database_session: int, con
         ta = add_to_times(times, ta, f'insert SNVs {len(missing)=}')
 
     if len(snv_positions) > 0:
-        values = [
-            (database_session, snv_obj.database_id, ','.join(snv_obj.tags))
-            for pos_obj in snv_positions
-            for snv_obj in pos_obj.mut_aas.values()
-        ]
+        if session_input_ids_enabled(config):
+            # An SNV of fused input entries gets a row per entry, so their tags (e.g. each
+            # entry's measured value) stay apart
+            values = [
+                (database_session, snv_obj.database_id, tags_str, input_id)
+                for pos_obj in snv_positions
+                for snv_obj in pos_obj.mut_aas.values()
+                for input_id, tags_str in session_input_rows(snv_obj.input_tags, snv_obj.tags)
+            ]
+            columns = ['Session', 'SNV', 'Tag', 'Input_Id']
+        else:
+            values = [
+                (database_session, snv_obj.database_id, ','.join(snv_obj.tags))
+                for pos_obj in snv_positions
+                for snv_obj in pos_obj.mut_aas.values()
+            ]
+            columns = ['Session', 'SNV', 'Tag']
         if len(values) > 0:
-            insert('RS_SNV_Session', ['Session', 'SNV', 'Tag'], values, config)
+            insert('RS_SNV_Session', columns, values, config)
 
         ta = add_to_times(times, ta, f'insert SNV sessions {len(snv_positions)=}')
 
@@ -1547,30 +1613,123 @@ def getPositions(
     return total_results, total_struct_ids
 
 
+def _select_position_columns(config: Config, internal_pos_ids, columns: list[str]) -> dict[int, tuple]:
+    """{internal position id (100 * Position_Id + db_nr): the row of the given Position_N columns}."""
+    pos_db_bins = [[] for _ in range(20)]
+    for internal_pos_id in internal_pos_ids:
+        pos_db_bins[int(internal_pos_id) % 100].append(int(internal_pos_id) // 100)
+    rows: dict[int, tuple] = {}
+    for db_nr, pos_db_ids in enumerate(pos_db_bins):
+        if len(pos_db_ids) == 0:
+            continue
+        for row in binningSelect(pos_db_ids, ['Position_Id'] + list(columns), f'Position_{db_nr}', config):
+            rows[100 * row[0] + db_nr] = tuple(row[1:])
+    return rows
+
+
+def get_interacting_positions(config: Config, internal_pos_ids) -> dict:
+    """{internal position id: position_interactions.InteractingPositions, or None where the
+    position has no list}. Positions not in the database are left out."""
+    from structman.lib import position_interactions
+    return {
+        internal_pos_id: position_interactions.decode_payload(row[0])
+        for internal_pos_id, row in _select_position_columns(config, internal_pos_ids, ['Interacting_Positions']).items()
+    }
+
+
+def resolve_position_numbers(config: Config, internal_pos_ids) -> dict[int, tuple[int, int]]:
+    """{internal position id: (protein db id, position number)}, e.g. for the ids of an
+    interacting positions list."""
+    return {
+        internal_pos_id: (row[1], row[0])
+        for internal_pos_id, row in _select_position_columns(config, internal_pos_ids, ['Position_Number', 'Protein']).items()
+    }
+
+
 # called by serializedPipeline
 def updateSession(session_id, time, config):
     update(config, 'Session', ['Session_Id', 'End'], [(str(session_id), str(time))])
 
 
 # called by serializedPipeline
+def session_input_ids_enabled(config: Config) -> bool:
+    """Whether the SNV and multi mutation session rows have the Input_Id column, checked on the first
+    call and kept in the config. Without it, the SNVs of fused input entries get one session row with
+    the tags of all entries, and which entry measured what is lost: a warning names the script that
+    adds the columns."""
+    enabled = getattr(config, 'session_input_ids_enabled', None)
+    if enabled is None:
+        from structman.lib import repairDB
+        enabled = repairDB.has_session_input_id_columns(config)
+        if not enabled:
+            config.errorlog.add_warning(
+                'The database lacks RS_SNV_Session.Input_Id and RS_Multi_Mutation_Session.Input_Id '
+                '(structman/scripts/add_session_input_ids.sql adds them): the SNVs of input entries with '
+                'identical sequences get the tags of all of them, without telling which entry they come from.')
+        config.session_input_ids_enabled = enabled
+    return enabled
+
+
+def session_input_rows(input_tags: dict[str, set[str]] | None, tags: set[str] | None) -> list[tuple[str | None, str | None]]:
+    """(Input_Id, joined tags) per session row of an SNV, protein or multi mutation: a row per input
+    entry for a fused one, a single row with no Input_Id (the protein's own entry) otherwise."""
+    if input_tags is None:
+        return [(None, ','.join(tags) if tags is not None else None)]
+    return [(input_id, ','.join(input_tags[input_id])) for input_id in sorted(input_tags)]
+
+
+def session_search_mode_enabled(config: Config) -> bool:
+    """Whether Session has the Search_Mode column, checked on the first call and kept in the config.
+
+    A database whose proteins carry their mode (Protein.Search_Mode) but whose sessions do not
+    cannot tell a run of an input in another mode from a rerun, and would reuse the other mode's
+    session: RuntimeError, naming the script that adds the column.
+    """
+    enabled = getattr(config, 'session_search_mode_enabled', None)
+    if enabled is None:
+        from structman.lib import repairDB
+        enabled = repairDB.has_session_search_mode_column(config)
+        if not enabled and repairDB.has_search_mode_column(config):
+            message = (
+                'The database has Protein.Search_Mode but lacks Session.Search_Mode, so a stored session '
+                'of the input cannot be told apart by mode (structman/scripts/add_session_search_mode.sql '
+                'adds it).')
+            config.logger.error(message)
+            raise RuntimeError(message)
+        config.session_search_mode_enabled = enabled
+    return enabled
+
+
 def insertSession(time, ori_filename, config):
     
     checksum = calc_checksum(ori_filename)
 
+    columns = ['Input_File', 'Checksum', 'Start']
     values = [(ori_filename, checksum, str(time))]
+    if session_search_mode_enabled(config):
+        columns.append('Search_Mode')
+        values = [value + (config.search_mode,) for value in values]
    
     if len(values) > 0:
-        insert('Session', ['Input_File', 'Checksum', 'Start'], values, config)
+        insert('Session', columns, values, config)
 
     session_id = getSessionId(ori_filename, config)
 
     return session_id
 
 def getSessionId(infile: str, config: Config):
+    """The session of the input file (path and checksum) in the run's search mode, or None.
+
+    Sessions of the file in other modes are not matched, nor are those of an unknown mode (NULL,
+    left by add_session_search_mode.sql for sessions without proteins): the input is then run anew.
+    """
     checksum = calc_checksum(infile)
 
     table = 'Session'
     columns = ['Session_Id', 'Checksum']
+    with_search_mode = session_search_mode_enabled(config)
+    if with_search_mode:
+        columns.append('Search_Mode')
 
     if config.verbosity >= 3:
         config.logger.info(f'Looking for infile {infile} with checksum {checksum} in getSessionId')
@@ -1580,9 +1739,20 @@ def getSessionId(infile: str, config: Config):
     if len(results) == 0:
         return None
 
+    other_modes = []
     for row in results:
-        if checksum == row[1]:
-            return row[0]
+        if checksum != row[1]:
+            continue
+        if with_search_mode and row[2] != config.search_mode:
+            other_modes.append(f'session {row[0]}: {row[2] or "unknown mode"}')
+            continue
+        return row[0]
+
+    if other_modes:
+        if config.verbosity >= 1:
+            config.logger.info(f'{infile} is stored in other search modes only ({", ".join(other_modes)}), '
+                               f'not in {config.search_mode}')
+        return None
 
     config.logger.info(f'Error in getSessionId:\nChecksum of infile {infile} not found in database:\n{results}')
 
@@ -1789,12 +1959,19 @@ def check_structures_shard(structure_ids: list[str], db_nr: int, config: Config)
     else:
         return [], db_nr
 
-def structureCheck(proteins: protein_package.Proteins, config: Config):
+def structureCheck(proteins: protein_package.Proteins, config: Config, structure_ids: set[str] | None = None):
+    """Marks the structures already in the database as stored, with their database ids.
+
+    With structure_ids only those are looked up (the new hits of the hit expansion), and
+    max_internal_struct_db_id is only ever raised, as the structures checked before keep theirs.
+    """
     if config.verbosity >= 4:
-        config.logger.info(f'Call of structureCheck {len(proteins.structures)=}')
+        config.logger.info(f'Call of structureCheck {len(proteins.structures)=} {None if structure_ids is None else len(structure_ids)=}')
 
     struct_bins = [[] for _ in range(20)]
-    for structure_id in proteins.structures:
+    for structure_id in (proteins.structures if structure_ids is None else structure_ids):
+        if structure_id not in proteins.structures:
+            continue
         bin_nr = struct_id_to_bin_nr(structure_id)
         struct_bins[bin_nr].append(structure_id)
 
@@ -1834,19 +2011,24 @@ def structureCheck(proteins: protein_package.Proteins, config: Config):
             if config.verbosity >= 6:
                 config.logger.info(f'{pdb_id} {chain} set as stored in structureCheck')
             #proteins.complexes[pdb_id].stored = True
-    if len(internal_db_ids) > 0:
+    if structure_ids is not None:
+        if len(internal_db_ids) > 0:
+            proteins.max_internal_struct_db_id = max(proteins.max_internal_struct_db_id, max(internal_db_ids))
+    elif len(internal_db_ids) > 0:
         proteins.max_internal_struct_db_id = max(internal_db_ids)
     else:
         proteins.max_internal_struct_db_id = 0
 
 def draw_complexes(config: Config, proteins, stored_complexes=[], draw_all=False, get_stable_objs = False, update_infos = False):
-    results = select(config, ['Complex_Id', 'PDB', 'Resolution', 'Chains', 'Homooligomers', 'Chaintypes'], 'Complex')
+    results = select(config, ['Complex_Id', 'PDB', 'Resolution', 'Chains', 'Homooligomers', 'Chaintypes', 'Chain_Origins'], 'Complex')
 
     for row in results:
         pdb_id = row[1]
         if pdb_id not in stored_complexes and not draw_all:
             continue
         chaintype_map = unpack(row[5])
+        # Symmetry copy -> the kept chain it copies (structural_analysis.complex_info).
+        chain_origins = unpack(row[6]) if row[6] is not None else {}
 
         try:
             resolution = float(row[2])
@@ -1856,11 +2038,11 @@ def draw_complexes(config: Config, proteins, stored_complexes=[], draw_all=False
 
         compl: complex_package.Complex
         if get_stable_objs:
-            compl = complex_package._Complex(pdb_id, chaintype_map=chaintype_map, resolution=resolution, chains_str=row[3], stored=True, database_id=row[0], homomers_str=row[4])
+            compl = complex_package._Complex(pdb_id, chaintype_map=chaintype_map, resolution=resolution, chains_str=row[3], stored=True, database_id=row[0], homomers_str=row[4], chain_origins=chain_origins)
 
         else:
             
-            compl = complex_package.Complex(pdb_id, chaintype_map=chaintype_map, resolution=resolution, chains_str=row[3], stored=True, database_id=row[0], homomers_str=row[4])
+            compl = complex_package.Complex(pdb_id, chaintype_map=chaintype_map, resolution=resolution, chains_str=row[3], stored=True, database_id=row[0], homomers_str=row[4], chain_origins=chain_origins)
 
         if update_infos:
             compl.getPage(config, self_update=True)
@@ -1968,7 +2150,7 @@ def insertStructures(structurelist: dict[str, set[str]], proteins, config):
     for pdb_id in structurelist:
         for chain in structurelist[pdb_id]:
             oligos = proteins.structures[pdb_id][chain].oligo
-            oligos = ''.join(oligos)
+            oligos = mmcifParser.join_chains(sorted(oligos))
             values.append((pdb_id, chain, oligos))
 
     t4 = time.time()
@@ -2004,6 +2186,12 @@ def insertStructures(structurelist: dict[str, set[str]], proteins, config):
         config.logger.info(f'insertStructures part 6: {t6-t5}')
 
 
+ALIGNMENT_COLUMNS = ['Protein', 'Structure', 'Sequence_Identity', 'Coverage', 'Alignment', 'Backmap']
+# scripts/add_structural_alignment_columns.sql: Method (0 sequence alignment, 1 LoLalign) and
+# the LoLalign scores of the pair (foldseek.stores.SCORE_COLUMNS), NULL for sequence alignments.
+STRUCTURAL_ALIGNMENT_COLUMNS = ['Method', 'Struct_Score', 'Struct_Prob', 'Struct_LDDT', 'Struct_TM']
+
+
 # called by serializedPipeline
 def insertAlignments(values, config: Config, db_lock = None):
 
@@ -2018,7 +2206,10 @@ def insertAlignments(values, config: Config, db_lock = None):
 
     for db_nr, values in enumerate(seperated_values):
         if len(values) > 0:
-            insert(f'Alignment_{db_nr}', ['Protein', 'Structure', 'Sequence_Identity', 'Coverage', 'Alignment', 'Backmap'], values, config, locked=True, db_lock=db_lock)
+            # align() appends the structural alignment columns when the database has them
+            # (repairDB.has_structural_alignment_columns); all rows of a run have the same length.
+            columns = ALIGNMENT_COLUMNS if len(values[0]) == len(ALIGNMENT_COLUMNS) else ALIGNMENT_COLUMNS + STRUCTURAL_ALIGNMENT_COLUMNS
+            insert(f'Alignment_{db_nr}', columns, values, config, locked=True, db_lock=db_lock)
     if config.verbosity >= 5:
         t1 = time.time()
         config.logger.info(f'Time for insertAlignments: {t1 - t0} {len(values)=}')
@@ -2350,45 +2541,40 @@ def getAlignments(proteins, config: Config, get_all_alignments=False):
 
     interacting_protein_db_ids = []
 
-    if config.compute_ppi:
-        rows = ['Structure', 'Protein', 'Sequence_Identity', 'Coverage', 'Alignment']
-        table = 'Alignment'
-        results = binningSelect(interacting_structures.keys(), rows, table, config)
+    rows = ['Structure', 'Protein', 'Sequence_Identity', 'Coverage', 'Alignment']
+    table = 'Alignment'
+    results = binningSelect(interacting_structures.keys(), rows, table, config)
 
-        for row in results:
+    for row in results:
 
-            prot_db_id = row[1]
+        prot_db_id = row[1]
 
-            structure_id = row[0]
-            seq_id = row[2]
-            coverage = row[3]
-            #alignment = unpack(row[4])
-            packed_alignment = row[4]
+        structure_id = row[0]
+        seq_id = row[2]
+        coverage = row[3]
+        #alignment = unpack(row[4])
+        packed_alignment = row[4]
 
-            structure_ids.add(structure_id)
+        structure_ids.add(structure_id)
 
-            #target_seq, template_seq = sdsc_utils.process_alignment_data(alignment)
+        #target_seq, template_seq = sdsc_utils.process_alignment_data(alignment)
 
-            if prot_db_id not in prot_structure_alignment_map:
-                prot_structure_alignment_map[prot_db_id] = {}
-                interacting_protein_db_ids.append(prot_db_id)
+        if prot_db_id not in prot_structure_alignment_map:
+            prot_structure_alignment_map[prot_db_id] = {}
+            interacting_protein_db_ids.append(prot_db_id)
 
-            prot_structure_alignment_map[prot_db_id][structure_id] = (packed_alignment, coverage, seq_id)
+        prot_structure_alignment_map[prot_db_id][structure_id] = (packed_alignment, coverage, seq_id)
 
     if config.verbosity >= 2:
         t6 = time.time()
         config.logger.info(f"Time for part 6 in getAlignments: {t6 - t5} {len(interacting_structures)=}")
 
-    if config.compute_ppi:
-        #pos_db_map = retrieve_stored_proteins(interacting_protein_db_ids, config, proteins, without_positions=True)
-        _ = retrieve_stored_proteins(interacting_protein_db_ids, config, proteins, with_struct_recs=False, return_pos_db_map=False)
+    #pos_db_map = retrieve_stored_proteins(interacting_protein_db_ids, config, proteins, without_positions=True)
+    _ = retrieve_stored_proteins(interacting_protein_db_ids, config, proteins, with_struct_recs=False, return_pos_db_map=False)
 
     if config.verbosity >= 2:
         t7 = time.time()
         config.logger.info(f'Time for part 7 in getAlignments: {str(t7 - t6)}, {len(interacting_protein_db_ids)}')
-
-    #if config.compute_ppi:
-    #    get_interfaces(interacting_protein_db_ids, config, proteins)
 
     if config.verbosity >= 2:
         t8 = time.time()
@@ -2746,8 +2932,33 @@ def getProtIdsFromSession(session_id, config: Config, prot_db_ids = None, filter
         tags = row[2]
         if tags is not None:
             tags = set(tags.split(','))
-        prot_ids[row[0]] = (row[1], tags)
+        if row[0] in prot_ids:
+            # Fused input entries have a row each (getInputTagsFromSession keeps them apart):
+            # joined like the single row of a protein fused before there were rows per entry
+            input_id, other_tags = prot_ids[row[0]]
+            if row[1] is not None and row[1] not in (input_id or '').split(','):
+                input_id = row[1] if input_id is None else f'{input_id},{row[1]}'
+            if tags is None:
+                tags = other_tags
+            elif other_tags is not None:
+                tags = tags | other_tags
+            prot_ids[row[0]] = (input_id, tags)
+        else:
+            prot_ids[row[0]] = (row[1], tags)
     return prot_ids
+
+
+def getInputTagsFromSession(session_id, config: Config) -> dict[int, list[tuple[str, str]]]:
+    """Protein database id -> [(input entry, its protein tags)] of a session, one per RS_Protein_Session row."""
+    results = select(config, ['Protein', 'Input_Id', 'Tags'], 'RS_Protein_Session', equals_rows={'Session': session_id})
+    input_tags: dict[int, list[tuple[str, str]]] = {}
+    for row in results:
+        if row[1] is None:
+            continue
+        if row[0] not in input_tags:
+            input_tags[row[0]] = []
+        input_tags[row[0]].append((row[1], row[2] if row[2] is not None else ''))
+    return input_tags
 
 def retrieve_gene_id_map(gene_db_ids, config):
     table = 'Gene'
@@ -2933,8 +3144,7 @@ def retrieve_stored_proteins(
 
                 else:
                     try:
-                        packed_mappings, _ = unpack(row[5])
-                        mappings_obj = unpack(packed_mappings)
+                        mappings_obj = unpack(row[5])
                         
                         mappings_obj.recommended_res = recommended_structure_str
                         mappings_obj.max_seq_res = max_seq_structure_str

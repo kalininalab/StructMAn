@@ -35,9 +35,11 @@ type_factor = {
 
 function_factor = {
                     'Protein interaction' : 1.0,
+                    'Homomer interaction' : 1.0,
                     'DNA interaction' : 1.0,
                     'RNA interaction' : 1.0,
                     'ligand interaction'  : 0.5,
+                    'Sugar interaction'   : 0.5,
                     'Peptide interaction' : 0.5,
                     'metal interaction'   : 0.2,
                     'ion interaction'     : 0.2,

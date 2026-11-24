@@ -1,4 +1,5 @@
-from structman.lib import pdbParser 
+from structman.lib import mmcifParser
+from structman.lib import pdbParser
 from structman.lib.sdsc.sdsc_utils import doomsday_protocol, is_alphafold_model, alphafold_model_id_to_file_path
 from structman.base_utils.base_utils import Slotted_obj
 
@@ -9,7 +10,7 @@ class Complex(Slotted_obj):
         'stored',       'lig_profile',          'metal_profile',
         'ion_profile',  'chain_chain_profile',  'homomers',
         'atom_count',   'page',                 'IAmap',
-        'interfaces',   'chain_names'
+        'interfaces',   'chain_names',          'chain_origins'
     ]
 
     slot_mask = [
@@ -18,15 +19,17 @@ class Complex(Slotted_obj):
         False,  False,  False,
         False,  False,  False,
         False,  False,  False,
-        True,   False
+        True,   False,  True
     ]
 
     def __init__(self, pdb_id = None, resolution=None, chains_str=None, lig_profile=None, lig_profile_str=None, metal_profile=None,
                  metal_profile_str=None, ion_profile=None, ion_profile_str=None, chain_chain_profile=None,
                  chain_chain_profile_str=None, stored=False, database_id=None, homomers=None, homomers_str=None, atom_count=None,
-                 IAmap = None, interfaces = None, chain_names = None, chaintype_map=None):
+                 IAmap = None, interfaces = None, chain_names = None, chaintype_map=None, chain_origins=None):
         self.pdb_id = pdb_id
-        self.chains = {}  # {One-letter-chain-id:chaintype} ; possible chaintypes: 'Protein','DNA','RNA,'Peptide'
+        self.chains = {}  # {chain id: chaintype} ; possible chaintypes: 'Protein','DNA','RNA,'Peptide','MISC'
+        # Symmetry copy -> the kept chain it copies; copies have no Structure of their own.
+        self.chain_origins = {} if chain_origins is None else chain_origins
         self.chainlist = None
         self.resolution = resolution
         self.database_id = database_id
@@ -97,12 +100,12 @@ class Complex(Slotted_obj):
         doomsday_protocol(self)
 
     def parseHomomersStr(self, homomers_str):
+        # Groups of chains, see mmcifParser.join_chain_groups: chain names can be longer
+        # than one character.
         homomers = {}
-        for chains in homomers_str.split(','):
+        for chains in mmcifParser.split_chain_groups(homomers_str):
             for chain in chains:
-                homomers[chain] = []
-                for chain2 in chains:
-                    homomers[chain].append(chain2)
+                homomers[chain] = list(chains)
         self.homomers = homomers
 
     def get_homomers(self, chain: str) -> str:
@@ -111,21 +114,21 @@ class Complex(Slotted_obj):
         return self.homomers[chain]
 
     def getHomomersStr(self):
-        return ','.join(self.getHomomersSets())
+        return mmcifParser.join_chain_groups(self.getHomomersSets())
 
-    def getHomomersSets(self):
+    def getHomomersSets(self) -> list[list[str]]:
         used_chains = set()
         parts = []
         for chain in self.homomers:
             if chain in used_chains:
                 continue
-            part = chain
+            part = [chain]
             used_chains.add(chain)
             for chain2 in self.homomers[chain]:
                 if chain2 == chain:
                     continue
                 used_chains.add(chain2)
-                part += chain2
+                part.append(chain2)
             parts.append(part)
         return parts
 
@@ -311,6 +314,18 @@ class Complex(Slotted_obj):
         return self.page
 
 
+def stored_copy_original(compl_obj, struct_chains) -> str | None:
+    """The first kept Protein chain with a stored Structure that has a symmetry copy in the
+    complex, or None."""
+    for copy, original in getattr(compl_obj, 'chain_origins', {}).items():
+        if compl_obj.chains.get(copy) != 'Protein':
+            continue
+        struct = struct_chains.get(original)
+        if struct is not None and struct.database_id is not None:
+            return original
+    return None
+
+
 class _Complex(Complex):
     slot_mask = [
         True,  True,   True,
@@ -318,5 +333,5 @@ class _Complex(Complex):
         True,  True,   True,
         True,  True,   True,
         True,  True,   True,
-        True    
+        True,  True,   True
     ]

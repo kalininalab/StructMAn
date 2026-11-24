@@ -284,6 +284,9 @@ def processAAChange(aachange, pdb_style=False):
         aa1 = aachange[0]
 
     if ord(aachange[-1]) > 47 and ord(aachange[-1]) < 58:  # if last char is a number
+        if pdb_style:
+            # An author residue id, always a string: '45', '-3' (and '52A' below).
+            return aachange, aa1, None, aachange[1:]
         pos = int(aachange[1:])
         aa2 = None
     elif pdb_style and aachange.count('_') == 1:
@@ -400,10 +403,9 @@ def process_mutations_str(config, mutation_str, tags, pos_set = None, pdb_style=
                 config.errorlog.add_warning("Position/Mutation String Format Error: %s\n%s\n%s\n%s" % (mutation_str, str(e), str(f), str(g)))
                 return None
 
-            if pos <= 0:
-                continue
-
             if pdb_style:
+                # pos is the author residue id ('45', '52A'); the sequence scan puts the position
+                # on its sequence position (serializedPipeline.map_pdb_sequences_onto_positions).
                 if aa2 is None:
                     position = position_package.Position(pdb_res_nr=pos, wt_aa=aa1, tags=tags)
                     positions.append(position)
@@ -412,7 +414,13 @@ def process_mutations_str(config, mutation_str, tags, pos_set = None, pdb_style=
                         position = position_package.Position(pdb_res_nr=pos, wt_aa=aa1, mut_aas=set(aa2), mut_tags_map={aa2: tags})
                     else:
                         position = position_package.Position(pdb_res_nr=pos, wt_aa=aa1, mut_aas=set(aa2))
+                    positions.append(position)
                     multi_mutations.append((position, aa2))
+                continue
+
+            if pos <= 0:
+                continue
+
             else:
                 if aa2 is None:
                     if aachange not in pos_set:

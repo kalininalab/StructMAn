@@ -96,6 +96,20 @@ def _get_cgroup_memory_limit_gigs():
 
     return None
 
+
+def _ray_visible_memory_limit_gigs():
+    """The cgroup memory limit in GiB that Ray's memory monitor itself sees, or None if it sees none.
+
+    The raylet does not walk the hierarchy like _get_cgroup_memory_limit_gigs; it reads only the
+    files at the root of the cgroup mount. Inside a container these hold the container's limit,
+    on a host under a systemd slice they are unlimited.
+    """
+    for path in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        limit = _read_cgroup_limit_file(path)
+        if limit is not None:
+            return limit / (1024 ** 3)
+    return None
+
 def _cgroup_v2_path() -> str | None:
     """This process's cgroup v2 path, or None on cgroup v1 or without /proc."""
     try:
@@ -536,19 +550,27 @@ RAY_MEMORY_THRESHOLD_ENV = 'RAY_memory_usage_threshold'
 RAY_DEFAULT_MEMORY_THRESHOLD = 0.95
 
 
-def ray_memory_usage_threshold(cgroup_limit_gigs: float | None, system_gigs: float | None) -> float | None:
+def ray_memory_usage_threshold(
+        cgroup_limit_gigs: float | None, system_gigs: float | None, ray_visible_gigs: float | None = None) -> float | None:
     """Ray's OOM-kill threshold that makes it fire at 95% of the cgroup limit, or None to leave it.
 
     Ray's memory monitor kills a task - which Ray then retries - once memory use passes
-    memory_usage_threshold (0.95). Measured against the whole machine, 0.95 of 1510.9 GiB is
-    1435 GiB: exactly the user slice's cgroup limit (1435.4 GiB), where the kernel's OOM killer
-    acts instead - and on 2026-09-24 it took the raylet and with it the whole run. Scaling the
-    threshold by limit / machine puts Ray's recoverable kill in front of the kernel's. Should Ray
-    measure the cgroup itself, it fires somewhat early, never late.
+    memory_usage_threshold (0.95) of the total it sees. Measured against the whole machine, 0.95
+    of 1510.9 GiB is 1435 GiB: exactly the user slice's cgroup limit (1435.4 GiB), where the
+    kernel's OOM killer acts instead - and on 2026-09-24 it took the raylet and with it the whole
+    run. Scaling the threshold by limit / total puts Ray's recoverable kill in front of the kernel's.
+
+    The total is not always the machine: Ray reads the root cgroup files itself
+    (ray_visible_gigs, see _ray_visible_memory_limit_gigs). In a container with a 600 GiB limit
+    on a 1007.7 GiB machine it already measures against 600 GiB, and scaling by 600 / 1007.7 on
+    top made it kill at 340 GiB - and retry the killed tasks - over and over (2026-11-02).
     """
-    if not cgroup_limit_gigs or not system_gigs or cgroup_limit_gigs >= system_gigs:
+    if not system_gigs:
         return None
-    return round(RAY_DEFAULT_MEMORY_THRESHOLD * cgroup_limit_gigs / system_gigs, 3)
+    ray_total_gigs = min(system_gigs, ray_visible_gigs) if ray_visible_gigs else system_gigs
+    if not cgroup_limit_gigs or cgroup_limit_gigs >= ray_total_gigs:
+        return None
+    return round(RAY_DEFAULT_MEMORY_THRESHOLD * cgroup_limit_gigs / ray_total_gigs, 3)
 
 
 def _drop_rejected_startup_config(config: Config, startup_config: dict, err) -> bool:
@@ -787,13 +809,19 @@ def ray_init(config: Config, n_try = 0, redis_mem_default = False, overwrite_log
     # Read by the raylet when it starts, so it has to be in the environment before ray.init.
     # A value the user set is left alone.
     if RAY_MEMORY_THRESHOLD_ENV not in os.environ:
-        threshold = ray_memory_usage_threshold(cgroup_limit_gigs, getattr(config, 'gigs_of_ram', None))
+        ray_visible_gigs = _ray_visible_memory_limit_gigs()
+        threshold = ray_memory_usage_threshold(cgroup_limit_gigs, getattr(config, 'gigs_of_ram', None), ray_visible_gigs)
         if threshold is not None:
             os.environ[RAY_MEMORY_THRESHOLD_ENV] = str(threshold)
             if config.verbosity >= 2:
                 config.logger.info(
                     f'Ray OOM-kill threshold {threshold} ({RAY_MEMORY_THRESHOLD_ENV}): 95% of the '
-                    f'{cgroup_limit_gigs:.1f} GiB cgroup limit on a {config.gigs_of_ram:.1f} GiB machine')
+                    f'{cgroup_limit_gigs:.1f} GiB cgroup limit on a {config.gigs_of_ram:.1f} GiB machine '
+                    f'(limit seen by Ray itself: {"none" if ray_visible_gigs is None else f"{ray_visible_gigs:.1f} GiB"})')
+        elif cgroup_limit_gigs is not None and config.verbosity >= 2:
+            config.logger.info(
+                f'Ray OOM-kill threshold left at its default {RAY_DEFAULT_MEMORY_THRESHOLD}: Ray itself '
+                f'measures against the {cgroup_limit_gigs:.1f} GiB cgroup limit')
 
     allow_spilling = getattr(config, 'ray_allow_spilling', False)
     if not allow_spilling:

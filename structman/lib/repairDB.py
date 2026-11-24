@@ -14,6 +14,10 @@ from structman.lib.database.database_core_functions import binningSelect, select
 #from structman.base_utils.config_class import Config
 
 from structman import _version
+from structman.lib.database import sqlite_schema
+
+# Written next to a local database in WAL mode.
+SQLITE_SIDE_FILES = ('-wal', '-shm')
 
 table_names =    [
             'Protein', 'Gene',
@@ -392,7 +396,11 @@ def clear(config):
 def destroy(config):
     try:
         if config.db_address == '-':
+            sql = f'remove {config.local_db_path}'
             os.remove(config.local_db_path)
+            for suffix in SQLITE_SIDE_FILES:
+                if os.path.exists(f'{config.local_db_path}{suffix}'):
+                    os.remove(f'{config.local_db_path}{suffix}')
         else:
             db, cursor = config.getDB()
             sql = 'DROP DATABASE `%s`' % config.db_name
@@ -407,10 +415,11 @@ def destroy(config):
 
 def insert_meta_data(config):
     db, cursor = config.getDB()
-    sql = f'Insert INTO Database_Metadata (StructMAn_Version, PPI_Feature) VALUES ("{_version.__version__}", "{int(config.compute_ppi)}");'
+    wildcard = _wildcard(config)
+    sql = f'INSERT INTO Database_Metadata (StructMAn_Version, PPI_Feature) VALUES ({wildcard}, {wildcard})'
 
     try:
-        cursor.execute(sql)
+        cursor.execute(sql, (_version.__version__, 1))
         db.commit()
     except:
         [e, f, g] = sys.exc_info()
@@ -437,10 +446,9 @@ def load(config):
         if os.path.exists(config.local_db_path):
             print(f'Database with path {config.local_db_path} already exists. If you want to recreate it, please call [structman database destroy] first.')
             return
-        else:
-            db = sqlite3.connect(config.local_db_path)
-            cursor = db.cursor()
-
+        create_sqlite_database(config)
+        insert_meta_data(config)
+        return
 
     if config.db_address != '-':
         sql = 'CREATE DATABASE `%s`' % config.db_name
@@ -498,48 +506,40 @@ def load(config):
                     db.close()
                 except:
                     pass
-    else:
-        if config.sqlite_database_source_path[-3:] == '.gz':
-            f = gzip.open(config.sqlite_database_source_path, 'rb')
-            binary = True
-        else:
-            f = open(config.sqlite_database_source_path, 'r')
-            binary = False
-        lines = f.readlines()
-        f.close()
-
-        sql_commands = []
-        new_command = ''
-        for line in lines:
-            if binary:
-                line = line.decode('ascii')
-            line = line.strip()
-
-            if line == '':
-                continue
-            if line[0] == '-':
-                continue
-            if line[:1] == '/*':
-                continue
-            new_command += line
-            if line[-1] == ';':
-                sql_commands.append(new_command)
-                new_command = ''
-
-        for sql_command in sql_commands:
-
-            try:
-                cursor.execute(sql_command)
-            except:
-                [e, f, g] = sys.exc_info()
-                g = traceback.format_exc()
-                print('\n'.join([str(e), str(f), str(g), sql_command]))
-                db.close()
-
 
     db.close()
 
     insert_meta_data(config)
+
+def sqlite_schema_script(config) -> str:
+    """The SQLite script a local database is created from: sqlite_database_source_path if the
+    config names one, else the translation of the MySQL schema (lib/database/sqlite_schema.py)."""
+    path = config.sqlite_database_source_path
+    if path is None:
+        return sqlite_schema.sqlite_schema(config.database_source_path)
+    opener = gzip.open if path.endswith('.gz') else open
+    with opener(path, 'rt') as f:
+        return f.read()
+
+
+def create_sqlite_database(config) -> None:
+    """Create the local database file with all tables. A failed creation leaves no file behind,
+    since an existing file counts as a created database."""
+    script = sqlite_schema_script(config)
+    db = sqlite3.connect(config.local_db_path)
+    try:
+        # WAL lets the ray workers read while one of them writes; the mode is stored in the file.
+        db.execute('PRAGMA journal_mode = WAL')
+        db.executescript(script)
+        db.commit()
+    except BaseException:
+        db.close()
+        for suffix in ('',) + SQLITE_SIDE_FILES:
+            if os.path.exists(f'{config.local_db_path}{suffix}'):
+                os.remove(f'{config.local_db_path}{suffix}')
+        raise
+    db.close()
+
 
 def check_structman_version(config):
 
@@ -560,10 +560,72 @@ def check_structman_version(config):
         elif database_version_number != database_version_number_in_db:
             print(f'\nWARNING\nVersion number ({_version.__version__}) does not match with the version number stored in the database ({version_in_db}).\nDatabase might not be compatible!\n')
 
-    if not ppi_feature and config.compute_ppi:
-        print('\nWARNING\nThe given database does not support the PPI feature and will not be computed.\n')
-    elif ppi_feature and not config.compute_ppi:
-        config.compute_ppi = True
+    if not ppi_feature:
+        print('\nWARNING\nThe given database was created without the PPI feature (Database_Metadata.PPI_Feature is 0).\n')
+
+
+def has_position_interaction_columns(config) -> bool:
+    """Whether every Structure_N and Position_N shard has the columns of the ranked interacting
+    positions (scripts/add_position_interactions.sql). An UPDATE that names a missing column
+    would fail and take the residue data of its whole chunk with it, so the pipeline asks this
+    first. Never raises: any failure counts as no."""
+    return has_columns(config, [(f'{table}_{db_nr}', column)
+                                for table, column in (('Structure', 'Interaction_Graph_Data'), ('Position', 'Interacting_Positions'))
+                                for db_nr in range(20)])
+
+def has_structural_alignment_columns(config) -> bool:
+    """Whether every Alignment_N shard has the columns of the structural alignment
+    (scripts/add_structural_alignment_columns.sql). Without them the alignment rows are written
+    without method and LoLalign scores. Never raises: any failure counts as no."""
+    return has_columns(config, [(f'Alignment_{db_nr}', 'Struct_TM') for db_nr in range(20)])
+
+def has_redundancy_clusters_column(config) -> bool:
+    """Whether Protein has the Redundancy_Clusters column (scripts/add_redundancy_clusters.sql).
+    Without it the clusters are not stored and no .nr.tsv is written. Never raises: any failure
+    counts as no."""
+    return has_column(config, 'Protein', 'Redundancy_Clusters')
+
+def has_columns(config, table_columns: list[tuple[str, str]]) -> bool:
+    """Whether every (table, column) exists, on MySQL and on the SQLite backend, asked over one
+    connection. Never raises: any failure counts as no."""
+    try:
+        db, cursor = config.getDB()
+        try:
+            for table, column in table_columns:
+                if config.db_address == '-':
+                    cursor.execute(f"PRAGMA table_info({table})")
+                    if not any(row[1] == column for row in cursor.fetchall()):
+                        return False
+                else:
+                    cursor.execute(f"SHOW COLUMNS FROM {table} LIKE '{column}'")
+                    if not cursor.fetchall():
+                        return False
+        finally:
+            db.close()
+    except Exception:
+        return False
+    return True
+
+def has_column(config, table: str, column: str) -> bool:
+    """Whether the table has the column, on MySQL and on the SQLite backend. Never raises: any
+    failure counts as no."""
+    return has_columns(config, [(table, column)])
+
+def has_search_mode_column(config) -> bool:
+    """Whether Protein has the Search_Mode column (scripts/add_search_mode.sql). Without it the
+    proteins of the search modes cannot be kept apart, and only deep runs are possible."""
+    return has_column(config, 'Protein', 'Search_Mode')
+
+def has_session_input_id_columns(config) -> bool:
+    """Whether RS_SNV_Session and RS_Multi_Mutation_Session have the Input_Id column
+    (scripts/add_session_input_ids.sql). Without it, the SNVs of fused input entries get one
+    session row with the tags of all entries."""
+    return has_columns(config, [('RS_SNV_Session', 'Input_Id'), ('RS_Multi_Mutation_Session', 'Input_Id')])
+
+def has_session_search_mode_column(config) -> bool:
+    """Whether Session has the Search_Mode column (scripts/add_session_search_mode.sql). Without it
+    a session is found by its input file alone, whatever mode it ran in."""
+    return has_column(config, 'Session', 'Search_Mode')
 
 # destroys and reinitializes the database
 def reinit(config):

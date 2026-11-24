@@ -6,6 +6,7 @@ import numpy as np
 from numba import njit
 from numba.core import types as numba_types
 from numba.typed import Dict as NumbaDict
+from structman.lib import mmcifParser
 from structman.lib.sdsc.sdsc_utils import doomsday_protocol
 from structman.base_utils.base_utils import Slotted_obj, add_to_times, aggregate_times
 from structman.base_utils.config_class import Config
@@ -371,10 +372,11 @@ def _run_entry_pass(
     fusion pass and True for a freshly created interface, which is what decided
     the conditional add_position and the recommended-complex overwrite there.
 
-    Both halves of each key are unpacked here, and the interacting protein's
-    position is read straight out of concat_backmaps through that protein's
-    (left, length) slice; an i_res past the end gives -1, which is the branch the
-    old IndexError took. state[_S_KEY] and state[_S_PROTEIN] are the resume point,
+    Both halves of each key are residue contigs (1-based), and every backmap is
+    indexed by contig (globalAlignment.getSubPos): backmap[res] is the target
+    protein's position, and the interacting protein's is read straight out of
+    concat_backmaps through that protein's (left, length) slice; an i_res past the
+    end gives -1, which is the branch the old IndexError took. state[_S_KEY] and state[_S_PROTEIN] are the resume point,
     with a protein index of -1 meaning the key's position bookkeeping has not run.
     """
     n_positions = state[_S_POSITIONS]
@@ -1543,8 +1545,7 @@ def calculate_aggregated_interface_map(
         for structure_db_id in structure_db_ids:
             if structure_db_id == -1:
                 continue
-            fused_id = structure_db_list[structure_db_id]
-            chain = fused_id[-1:].decode()
+            _, chain = mmcifParser.split_chain_id(structure_db_list[structure_db_id].decode())
 
             chain_to_s_db_ids[chain] = structure_db_id
             store_index, _, _, index_left, index_right, _, _ = structs_from_db[structure_db_id]
@@ -1649,11 +1650,14 @@ def calculate_aggregated_interface_map(
 
             entry_scores_store = concat_scores_stores[store_index]
             for entry in range(n_entries):
-                i_structure_db_id = chain_to_s_db_ids.get(entry_i_chains[entry], -1)
+                # A symmetry copy is mapped through the structure of the kept chain it copies
+                # (mmcifParser.make_partner_chain) and keeps its own name as partner.
+                i_chain, i_structure_chain = mmcifParser.split_partner_chain(entry_i_chains[entry])
+                i_structure_db_id = chain_to_s_db_ids.get(i_structure_chain, -1)
                 if i_structure_db_id == -1:
                     entry_i_chain_idx[entry] = -1
                     continue
-                entry_i_chain_idx[entry] = store.intern(entry_i_chains[entry])
+                entry_i_chain_idx[entry] = store.intern(i_chain)
                 entry_bm_offset[entry], entry_bm_count[entry] = backmap_span.get(
                     i_structure_db_id, (0, 0))
 

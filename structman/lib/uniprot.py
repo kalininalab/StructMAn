@@ -1,3 +1,4 @@
+import copy
 import os
 import sys
 import traceback
@@ -18,7 +19,7 @@ from structman.lib.sdsc import protein as protein_package
 from structman.lib.sdsc import gene as gene_package
 from structman.lib.sdsc import position as position_package
 from structman.lib.sdsc import indel as indel_package
-from structman.lib.pdbParser import standardParsePDB, parse_chaintype_map
+from structman.lib import assembly_retrieval
 from structman.base_utils import base_utils
 from structman.settings import HUMAN_INFO_MAP
 from structman.base_utils.base_utils import calculate_chunksizes
@@ -271,22 +272,50 @@ def indel_insert(
     return
 
 @ray.remote
-def fetch_chains(package, config):
-    results = []
-    for pdb_id in package:
-        page, _ = standardParsePDB(pdb_id, config, only_first_model = True)
-        if page == '':
-            continue
+def resolve_pdb_package(package, config):
+    """assembly_retrieval.resolve_inputs for a package of PDB input keys, in a worker."""
+    return assembly_retrieval.resolve_inputs(package, config)
 
-        chain_type_map = parse_chaintype_map(page)
 
-        chains = []
-        for chain_id in chain_type_map:
-            if chain_type_map[chain_id] == 'Protein':
-                chains.append(chain_id)
-        results.append((pdb_id, chains))
+def resolve_pdb_inputs(config: Config, keys: list[str], parallel: bool) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """{PDB input key: [assembly chain ids]} and {key: why it could not be resolved}."""
+    if not parallel:
+        return assembly_retrieval.resolve_inputs(keys, config)
+    small_chunksize, big_chunksize, n_of_small_chunks, n_of_big_chunks = calculate_chunksizes(config.proc_n, len(keys))
+    # IdMapping runs inside buildQueue, before the pipeline's own ray_init in
+    # serializedPipeline.main. Without this the ray.put below fell into ray's
+    # auto_init_hook and cold started an unconfigured cluster - spilling enabled,
+    # /tmp as spill directory, no watchdog - which every later ray_init then found
+    # already initialized and left alone. That cost a whole-PDB run an ENOSPC.
+    ray_init(config)
+    config_store = ray.put(config)
+    processes = []
+    pos = 0
+    for n_chunks, chunksize in ((n_of_big_chunks, big_chunksize), (n_of_small_chunks, small_chunksize)):
+        for _ in range(n_chunks):
+            if chunksize == 0 or pos >= len(keys):
+                break
+            processes.append(resolve_pdb_package.remote(keys[pos:pos + chunksize], config_store))
+            pos += chunksize
+    if pos < len(keys):
+        processes.append(resolve_pdb_package.remote(keys[pos:], config_store))
+    resolved, errors = {}, {}
+    for package_resolved, package_errors in ray.get(processes):
+        resolved.update(package_resolved)
+        errors.update(package_errors)
+    return resolved, errors
 
-    return results
+
+def _merge_prot_map_entries(entries):
+    """One prot_map entry (positions, indels, multi mutations) out of several inputs naming the same chain."""
+    if len(entries) == 1:
+        return entries[0]
+    positions, indels, multi_mutations = [], [], []
+    for entry_positions, entry_indels, entry_multi_mutations in entries:
+        positions.extend(entry_positions)
+        indels.extend(entry_indels)
+        multi_mutations.extend(entry_multi_mutations)
+    return positions, indels, multi_mutations
 
 
 # called by serializedPipeline
@@ -595,95 +624,37 @@ def IdMapping(
             ref = ac_np_map[u_ac]
             proteins[u_ac].ref_id = ref
 
-    # parallel_db_access, not just the count: it is false for read_only runs and for
-    # proc_n == 1, and the branch below is the only thing in buildQueue that would
-    # start a cluster for them. The else branch does the same expansion serially.
-    if number_of_pdbs_to_expand >= config.proc_n and parallel_db_access(config):
-        small_chunksize, big_chunksize, n_of_small_chunks, n_of_big_chunks = calculate_chunksizes(config.proc_n, number_of_pdbs_to_expand)
-        package: list[str] = []
-        fetch_chain_processes = []
-        # IdMapping runs inside buildQueue, before the pipeline's own ray_init in
-        # serializedPipeline.main. Without this the ray.put below fell into ray's
-        # auto_init_hook and cold started an unconfigured cluster - spilling enabled,
-        # /tmp as spill directory, no watchdog - which every later ray_init then found
-        # already initialized and left alone. That cost a whole-PDB run an ENOSPC.
-        ray_init(config)
-        config_store = ray.put(config)
-        for pdb_tuple in pdb_map:
-            if pdb_tuple in prot_gene_map:
-                gene_id = prot_gene_map[pdb_tuple]
-            else:
-                gene_id = None
-            if pdb_tuple[-1] == '-':
-                package.append(pdb_tuple[:4])
-                if len(fetch_chain_processes) < n_of_big_chunks:
-                    if len(package) == big_chunksize:
-                        fetch_chain_processes.append(fetch_chains.remote(package, config_store))
-                        package = []
-                else:
-                    if len(package) == small_chunksize:
-                        fetch_chain_processes.append(fetch_chains.remote(package, config_store))
-                        package = []
-            else:
-                integrate_protein(config, proteins, genes, indel_map, pdb_tuple, pdb_tuple, pdb_map, is_pdb_input = True, pdb_id = pdb_tuple, gene_id = gene_id, protein_specific_tags = prot_tags_map[pdb_tuple])
-        if len(package) > 0:
-            fetch_chain_processes.append(fetch_chains.remote(package, config_store))
-            package = []
+    # PDB inputs: every key (1ABC, 1ABC-2, 1ABC:A, 1ABC-2:A) becomes one or more assembly chains
+    # 1ABC-n:A, read from the mmCIF assemblies (assembly_retrieval). parallel_db_access, not just
+    # the count: it is false for read_only runs and for proc_n == 1, which must not start ray.
+    if len(pdb_map) > 0:
+        parallel = number_of_pdbs_to_expand >= config.proc_n and parallel_db_access(config)
+        resolved, unresolved = resolve_pdb_inputs(config, list(pdb_map.keys()), parallel)
+        for key, reason in unresolved.items():
+            config.errorlog.add_warning(f'PDB input {key} skipped: {reason}')
 
-        fetch_chains_results: list[list[tuple[str, list[str]]]]= ray.get(fetch_chain_processes)
+        # Several inputs can name the same chain (1ABC:A and 1ABC-1:A); their positions, tags and
+        # genes are merged. An input that expands to several chains gives each chain its own copy
+        # of the positions: they are filled per chain by the sequence scan.
+        chain_entries: dict[str, list] = {}
+        chain_tags: dict[str, set] = {}
+        chain_genes: dict[str, str] = {}
+        for key, chain_ids in resolved.items():
+            for n, chain_id in enumerate(chain_ids):
+                entry = pdb_map[key] if n == 0 else copy.deepcopy(pdb_map[key])
+                chain_entries.setdefault(chain_id, []).append(entry)
+                chain_tags.setdefault(chain_id, set()).update(prot_tags_map.get(key) or set())
+                if prot_gene_map.get(key) is not None and chain_id not in chain_genes:
+                    chain_genes[chain_id] = prot_gene_map[key]
+                if key in indel_map and key != chain_id:
+                    indel_map[chain_id] = indel_map[key]
+            if key in indel_map and key not in chain_entries:
+                del indel_map[key]
 
-        expanded_pdbs = {}
-        for fetch_chains_result in fetch_chains_results:
-            for pdb_id, chains in fetch_chains_result:
-                pdb_tuple = f'{pdb_id}:-'
-                if pdb_tuple in indel_map:
-                    for chain in chains:
-                        new_pdb_tuple = f'{pdb_tuple[:4]}:{chain}'
-                        indel_map[new_pdb_tuple] = indel_map[pdb_tuple]
-                    del indel_map[pdb_tuple]
-                for chain in chains:
-                    new_pdb_tuple = f'{pdb_tuple[:4]}:{chain}'   
-                    expanded_pdbs[new_pdb_tuple] = pdb_map[pdb_tuple]
-
-        for new_pdb_tuple in expanded_pdbs:
-            integrate_protein(config, proteins, genes, indel_map, new_pdb_tuple, new_pdb_tuple, expanded_pdbs, is_pdb_input = True, pdb_id = new_pdb_tuple, protein_specific_tags = prot_tags_map[new_pdb_tuple[:4]])
-
-        
-    else:
-        expanded_pdbs = {}
-        for pdb_tuple in pdb_map:
-            if pdb_tuple in prot_gene_map:
-                gene_id = prot_gene_map[pdb_tuple]
-            else:
-                gene_id = None
-            if pdb_tuple[-1] == '-':
-                page, _ = standardParsePDB(pdb_tuple[:4], config, only_first_model = True)
-                if page == '':
-                    continue
-
-                chain_type_map = parse_chaintype_map(page)
-
-                if config.verbosity >= 5:
-                    config.logger.info(f'Chaintype map for {pdb_tuple}: {chain_type_map}')
-
-                chains = []
-                for chain_id in chain_type_map:
-                    if chain_type_map[chain_id] == 'Protein':
-                        chains.append(chain_id)
-
-                if pdb_tuple in indel_map:
-                    for chain in chains:
-                        new_pdb_tuple = f'{pdb_tuple[:4]}:{chain}'
-                        indel_map[new_pdb_tuple] = indel_map[pdb_tuple]
-                    del indel_map[pdb_tuple]
-                for chain in chains:
-                    new_pdb_tuple = f'{pdb_tuple[:4]}:{chain}'   
-                    expanded_pdbs[new_pdb_tuple] = pdb_map[pdb_tuple]
-            else:
-                integrate_protein(config, proteins, genes, indel_map, pdb_tuple, pdb_tuple, pdb_map, is_pdb_input = True, pdb_id = pdb_tuple, gene_id = gene_id, protein_specific_tags = prot_tags_map[pdb_tuple])
-
-            for new_pdb_tuple in expanded_pdbs:
-                integrate_protein(config, proteins, genes, indel_map, new_pdb_tuple, new_pdb_tuple, expanded_pdbs, is_pdb_input = True, pdb_id = new_pdb_tuple, protein_specific_tags = prot_tags_map[new_pdb_tuple[:4]])
+        expanded_pdbs = {chain_id: _merge_prot_map_entries(entries) for chain_id, entries in chain_entries.items()}
+        for chain_id in expanded_pdbs:
+            integrate_protein(config, proteins, genes, indel_map, chain_id, chain_id, expanded_pdbs, is_pdb_input = True,
+                              pdb_id = chain_id, gene_id = chain_genes.get(chain_id), protein_specific_tags = chain_tags[chain_id])
 
     return proteins, indel_map, genes
 

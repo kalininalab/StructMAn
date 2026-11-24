@@ -34,7 +34,12 @@ CREATE TABLE `Alignment_0` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -46,7 +51,12 @@ CREATE TABLE `Alignment_1` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -57,7 +67,12 @@ CREATE TABLE `Alignment_2` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -68,7 +83,12 @@ CREATE TABLE `Alignment_3` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -79,7 +99,12 @@ CREATE TABLE `Alignment_4` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -90,7 +115,12 @@ CREATE TABLE `Alignment_5` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -101,7 +131,12 @@ CREATE TABLE `Alignment_6` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -112,7 +147,12 @@ CREATE TABLE `Alignment_7` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -123,7 +163,12 @@ CREATE TABLE `Alignment_8` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -134,7 +179,12 @@ CREATE TABLE `Alignment_9` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -144,7 +194,12 @@ CREATE TABLE `Alignment_10` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -156,7 +211,12 @@ CREATE TABLE `Alignment_11` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -167,7 +227,12 @@ CREATE TABLE `Alignment_12` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -178,7 +243,12 @@ CREATE TABLE `Alignment_13` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -189,7 +259,12 @@ CREATE TABLE `Alignment_14` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -200,7 +275,12 @@ CREATE TABLE `Alignment_15` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -211,7 +291,12 @@ CREATE TABLE `Alignment_16` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -222,7 +307,12 @@ CREATE TABLE `Alignment_17` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -233,7 +323,12 @@ CREATE TABLE `Alignment_18` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -244,7 +339,12 @@ CREATE TABLE `Alignment_19` (
   `Sequence_Identity` float DEFAULT NULL,
   `Coverage` float DEFAULT NULL,
   `Alignment` BLOB(65535) DEFAULT NULL,
-  `Backmap` BLOB(65535) DEFAULT NULL
+  `Backmap` BLOB(65535) DEFAULT NULL,
+  `Method` tinyint UNSIGNED DEFAULT NULL,
+  `Struct_Score` float DEFAULT NULL,
+  `Struct_Prob` float DEFAULT NULL,
+  `Struct_LDDT` float DEFAULT NULL,
+  `Struct_TM` float DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -260,6 +360,7 @@ CREATE TABLE `Complex` (
   `Chains` text,
   `Homooligomers` text,
   `Chaintypes` mediumblob,
+  `Chain_Origins` mediumblob,
   `Profiles` BLOB(65535) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
@@ -272,7 +373,7 @@ CREATE TABLE `Complex` (
 CREATE TABLE `Interface` (
   `Interface_Id` int(11) UNSIGNED NOT NULL,
   `Protein` int(10) UNSIGNED NOT NULL,
-  `Structure_Recommendation` varchar(32) NOT NULL,
+  `Structure_Recommendation` varchar(128) NOT NULL,
   `Hash` bigint(20) UNSIGNED NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
@@ -286,8 +387,8 @@ CREATE TABLE `Protein_Protein_Interaction_0` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -302,8 +403,8 @@ CREATE TABLE `Protein_Protein_Interaction_1` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -318,8 +419,8 @@ CREATE TABLE `Protein_Protein_Interaction_2` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -334,8 +435,8 @@ CREATE TABLE `Protein_Protein_Interaction_3` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -350,8 +451,8 @@ CREATE TABLE `Protein_Protein_Interaction_4` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -366,8 +467,8 @@ CREATE TABLE `Protein_Protein_Interaction_5` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -382,8 +483,8 @@ CREATE TABLE `Protein_Protein_Interaction_6` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -398,8 +499,8 @@ CREATE TABLE `Protein_Protein_Interaction_7` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -414,8 +515,8 @@ CREATE TABLE `Protein_Protein_Interaction_8` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -430,8 +531,8 @@ CREATE TABLE `Protein_Protein_Interaction_9` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -443,8 +544,8 @@ CREATE TABLE `Protein_Protein_Interaction_10` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -459,8 +560,8 @@ CREATE TABLE `Protein_Protein_Interaction_11` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -475,8 +576,8 @@ CREATE TABLE `Protein_Protein_Interaction_12` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -491,8 +592,8 @@ CREATE TABLE `Protein_Protein_Interaction_13` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -507,8 +608,8 @@ CREATE TABLE `Protein_Protein_Interaction_14` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -523,8 +624,8 @@ CREATE TABLE `Protein_Protein_Interaction_15` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -539,8 +640,8 @@ CREATE TABLE `Protein_Protein_Interaction_16` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -555,8 +656,8 @@ CREATE TABLE `Protein_Protein_Interaction_17` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -571,8 +672,8 @@ CREATE TABLE `Protein_Protein_Interaction_18` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -587,8 +688,8 @@ CREATE TABLE `Protein_Protein_Interaction_19` (
   `Protein_A` int(10) UNSIGNED NOT NULL,
   `Protein_B` int(10) UNSIGNED NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain_A` char(1) DEFAULT NULL,
-  `Chain_B` char(1) DEFAULT NULL,
+  `Chain_A` varchar(32) DEFAULT NULL,
+  `Chain_B` varchar(32) DEFAULT NULL,
   `Interaction_Score` float DEFAULT NULL,
   `Pos_Pos_Data` mediumblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
@@ -616,7 +717,9 @@ CREATE TABLE `Protein` (
   `Sequence_Hash` int(10) UNSIGNED DEFAULT NULL,
   `Ensembl_Ids` text,
   `PDB_Ids` text,
-  `Other_Ids` text
+  `Other_Ids` text,
+  `Redundancy_Clusters` longblob DEFAULT NULL,
+  `Search_Mode` varchar(16) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -684,7 +787,8 @@ CREATE TABLE `Position_0` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -695,7 +799,8 @@ CREATE TABLE `Position_1` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -706,7 +811,8 @@ CREATE TABLE `Position_2` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -717,7 +823,8 @@ CREATE TABLE `Position_3` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -728,7 +835,8 @@ CREATE TABLE `Position_4` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -739,7 +847,8 @@ CREATE TABLE `Position_5` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -750,7 +859,8 @@ CREATE TABLE `Position_6` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -761,7 +871,8 @@ CREATE TABLE `Position_7` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -772,7 +883,8 @@ CREATE TABLE `Position_8` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -783,7 +895,8 @@ CREATE TABLE `Position_9` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -794,7 +907,8 @@ CREATE TABLE `Position_10` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -805,7 +919,8 @@ CREATE TABLE `Position_11` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -816,7 +931,8 @@ CREATE TABLE `Position_12` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -827,7 +943,8 @@ CREATE TABLE `Position_13` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -838,7 +955,8 @@ CREATE TABLE `Position_14` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -849,7 +967,8 @@ CREATE TABLE `Position_15` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -860,7 +979,8 @@ CREATE TABLE `Position_16` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -871,7 +991,8 @@ CREATE TABLE `Position_17` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -882,7 +1003,8 @@ CREATE TABLE `Position_18` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -893,7 +1015,8 @@ CREATE TABLE `Position_19` (
   `Wildtype_Residue` char(1) DEFAULT NULL,
   `Protein` int(10) UNSIGNED DEFAULT NULL,
   `Recommended_Structure_Data` varbinary(512) DEFAULT NULL,
-  `Position_Data` BLOB(65535) DEFAULT NULL
+  `Position_Data` BLOB(65535) DEFAULT NULL,
+  `Interacting_Positions` BLOB DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -991,7 +1114,7 @@ CREATE TABLE `RS_Protein_Session` (
 CREATE TABLE `RS_Position_Interface` (
   `Interface` int(10) UNSIGNED NOT NULL,
   `Position` int(11) NOT NULL,
-  `Recommended_Residue` varchar(32) DEFAULT NULL
+  `Recommended_Residue` varchar(128) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 
@@ -1026,7 +1149,8 @@ CREATE TABLE `Database_Metadata` (
 CREATE TABLE `RS_Multi_Mutation_Session` (
   `Session` int(11) NOT NULL,
   `Multi_Mutation` int(11) NOT NULL,
-  `Tags` mediumtext COLLATE utf8_unicode_ci
+  `Tags` mediumtext COLLATE utf8_unicode_ci,
+  `Input_Id` text COLLATE utf8_unicode_ci
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8 COLLATE=utf8_unicode_ci;
 
 -- --------------------------------------------------------
@@ -1038,7 +1162,7 @@ CREATE TABLE `RS_Multi_Mutation_Session` (
 CREATE TABLE `RS_Ligand_Structure` (
   `Ligand` int(11) NOT NULL,
   `Complex` int(11) UNSIGNED NOT NULL,
-  `Chain` char(1) DEFAULT NULL,
+  `Chain` varchar(32) DEFAULT NULL,
   `Residue` varchar(16) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
@@ -1063,7 +1187,8 @@ CREATE TABLE `RS_Position_Session` (
 CREATE TABLE `RS_SNV_Session` (
   `SNV` int(11) NOT NULL,
   `Session` int(11) NOT NULL,
-  `Tag` mediumtext
+  `Tag` mediumtext,
+  `Input_Id` text
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -1077,7 +1202,8 @@ CREATE TABLE `Session` (
   `Input_File` varchar(255) NOT NULL,
   `Checksum` INT(4) UNSIGNED DEFAULT NULL,
   `Start` datetime NOT NULL,
-  `End` datetime DEFAULT NULL
+  `End` datetime DEFAULT NULL,
+  `Search_Mode` varchar(16) DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------
@@ -1089,261 +1215,281 @@ CREATE TABLE `Session` (
 CREATE TABLE `Structure_0` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_1` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_2` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_3` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_4` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_5` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_6` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_7` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_8` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_9` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_10` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_11` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_12` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_13` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_14` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_15` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_16` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_17` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_18` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 CREATE TABLE `Structure_19` (
   `Structure_Id` int(11) UNSIGNED NOT NULL,
   `PDB` varchar(64) NOT NULL,
-  `Chain` char(1) NOT NULL,
+  `Chain` varchar(32) NOT NULL,
   `Complex` int(10) UNSIGNED NOT NULL,
   `Resolution` float DEFAULT NULL,
-  `Homooligomer` varchar(256) DEFAULT NULL,
+  `Homooligomer` varchar(1024) DEFAULT NULL,
   `Parse_Data` longblob DEFAULT NULL,
   `Interacting_Residue_Data` longblob DEFAULT NULL,
   `Residue_Data` longblob DEFAULT NULL,
-  `Simple_Class_Data` longblob DEFAULT NULL
+  `Simple_Class_Data` longblob DEFAULT NULL,
+  `Interaction_Graph_Data` longblob DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=latin1;
 
 -- --------------------------------------------------------

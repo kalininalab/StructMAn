@@ -2,10 +2,12 @@ import numpy as np
 
 from structman.lib.sdsc.mutations import MultiMutation
 import structman.lib.sdsc.structure as structure_package
-from structman.lib.sdsc.complex import Complex
+from structman.lib.sdsc.complex import Complex, stored_copy_original
 from structman.lib.sdsc.sdsc_utils import doomsday_protocol, is_mutant_ac
 from structman.lib.sdsc.position import Position
+from structman.lib.sdsc.snv import merge_input_tags
 from structman.base_utils.base_utils import Slotted_obj, sequence_hash
+from structman.lib import mmcifParser
 
 
 # The amino acid sequence is the identity of a protein: one sequence, one entry. The
@@ -61,8 +63,11 @@ def identifier_kind(identifier: str) -> str | None:
     """
     if identifier is None or len(identifier) == 0:
         return None
-    if identifier.count(':') == 1 and len(identifier) == 6:
-        return ID_TYPE_PDB
+    if identifier.count(':') == 1:
+        # 1ABC-2:A (assembly chain, mmcifParser.make_chain_id), and the PDB format era's 1ABC:A
+        structure_id, _, chain = identifier.partition(':')
+        if len(identifier) == 6 or (mmcifParser.is_assembly_id(structure_id) and mmcifParser.is_valid_chain_name(chain)):
+            return ID_TYPE_PDB
     if identifier[:3] in ('NP_', 'NM_', 'XP_', 'XM_'):
         return ID_TYPE_REFSEQ
     if identifier[:3] == 'ENS':
@@ -125,7 +130,7 @@ class Protein(Slotted_obj):
         'insertion_positions',      'deletion_flanks',              'number_of_mappings',
         'identifiers',              'input_ids',
         'structure_idx',            'structure_registry',           'annotations_built',
-        'sequence_from_input'
+        'sequence_from_input',      'input_tags'
         ]
 
     slot_mask = [
@@ -141,7 +146,7 @@ class Protein(Slotted_obj):
         True, True, True,
         True, True,
         False, False, False,
-        True
+        True, False
     ]
 
     def __init__(self, errorlog = None, primary_protein_id=None, u_ac=None, u_id=None, ref_id=None, ref_nt_id = None, wildtype_protein=None, gene = None,
@@ -195,6 +200,10 @@ class Protein(Slotted_obj):
             self.tags = set([])
         else:
             self.tags = tags
+        # The protein tags per input entry, once proteins of identical sequence got fused
+        # (stamp_input_tags). None for a protein that was never fused: its tags all belong
+        # to input_id.
+        self.input_tags: dict[str, set[str]] | None = None
         if self.wildtype_protein is None and (self.mutant_type == 'indel' or self.mutant_type == 'multi'):
             self.wildtype_protein = self.primary_protein_id.split('_del')[0].split('_ins')[0]
         else:
@@ -622,6 +631,36 @@ class Protein(Slotted_obj):
             flat |= identifiers
         return flat
 
+    def own_input_id(self) -> str:
+        return self.input_id if self.input_id is not None else self.primary_protein_id
+
+    def get_input_tags(self) -> dict[str, set[str]] | None:
+        # Not serialised (slot_mask), so absent on a deserialised copy
+        return getattr(self, 'input_tags', None)
+
+    def stamp_input_tags(self) -> None:
+        """Files the protein's tags and its SNVs' tags under its input entry, before it gets
+        fused with a protein of identical sequence.
+
+        The fusion makes one protein of them - its structural annotation is the same for all -
+        but the entries can be different experiments on it (e.g. a function type tag on the
+        protein, a measured value tag on each SNV). The plain tags become the union of all
+        entries', these maps keep them apart for RS_Protein_Session and RS_SNV_Session.
+
+        Only once per protein: after its first fusion everything on it is filed already, and
+        what later fusions bring along is filed by the protein it came from.
+        """
+        if self.get_input_tags() is not None:
+            return
+        own_input_id = self.own_input_id()
+        self.input_tags = {own_input_id: set(self.tags)}
+        for position in self.positions:
+            if position is None:
+                continue
+            for snv in position.mut_aas.values():
+                if snv.input_tags is None:
+                    snv.input_tags = {own_input_id: set(snv.tags)}
+
     def get_sequence_hash(self):
         """CRC32 of this protein's sequence, or None when it has none yet.
 
@@ -1019,7 +1058,7 @@ class Protein(Slotted_obj):
                         continue
                 protein_name = mut_prot_id
 
-            multi_mutation_obj = MultiMutation(self.primary_protein_id, protein_name, multi_mutation, tags = mm_tags)
+            multi_mutation_obj = MultiMutation(self.primary_protein_id, protein_name, multi_mutation, tags = mm_tags, input_id = self.own_input_id())
             multi_mutation_objects.append(multi_mutation_obj)
 
         return multi_mutation_objects
@@ -1201,6 +1240,10 @@ class Proteins(Slotted_obj):
             )
             return False
 
+        # Before any SNV moves: what each entry asked for stays apart from the other's
+        canonical.stamp_input_tags()
+        duplicate.stamp_input_tags()
+
         # add_positions mutates and shortens the list it is handed, so it must never
         # see the duplicate's own list - it is still attached to the object that is
         # about to be deconstructed.
@@ -1209,6 +1252,7 @@ class Proteins(Slotted_obj):
             canonical.add_positions(transferred)
 
         canonical.tags = canonical.tags | duplicate.tags
+        canonical.input_tags = merge_input_tags(canonical.input_tags, duplicate.get_input_tags())
         canonical.sequence_from_input = canonical.sequence_from_input or duplicate.sequence_from_input
 
         for id_id, other_id in duplicate.other_ids.items():
@@ -1495,11 +1539,15 @@ class Proteins(Slotted_obj):
         return structures
 
     def protein_chain_count(self, pdb_id: str) -> int:
-        """The protein chains of a complex that have a stored Structure.
+        """The protein chains of a complex that have a stored Structure, plus one for the
+        symmetry copies of such chains.
 
         These are the chains compl_struct_db_id_matrix holds for the complex during
         aggregation, i.e. the chains an interface can be found between, so a complex
-        with fewer than two has no protein-protein interface.
+        with fewer than two has no protein-protein interface. A symmetry copy has no
+        Structure of its own; its interfaces are mapped through the kept chain it copies,
+        so a chain with a copy next to it (a symmetric homodimer) is an interface partner.
+        Copies count once, however many there are.
         """
         compl_obj = self.complexes.get(pdb_id)
         if compl_obj is None:
@@ -1512,6 +1560,8 @@ class Proteins(Slotted_obj):
             struct = struct_chains.get(chain)
             if struct is None or struct.database_id is None:
                 continue
+            chain_count += 1
+        if chain_count > 0 and stored_copy_original(compl_obj, struct_chains) is not None:
             chain_count += 1
         return chain_count
 

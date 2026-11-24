@@ -1,0 +1,6 @@
+{
+  "zenodo_record": "23910649",
+  "doi": "10.5281/zenodo.23910649",
+  "concept_doi": "10.5281/zenodo.23910648",
+  "comment": "Zenodo record of the StructMAn data release this package reads (structman/scripts/dataRelease.py); pinned to one version. The config key data_release_url overrides it."
+}

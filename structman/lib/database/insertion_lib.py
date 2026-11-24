@@ -5,6 +5,7 @@ import multiprocessing
 from structman.lib.pdbParser import parseLigandDB, getSI, updateLigandDB
 from structman.lib.sdsc import interface as interface_package
 from structman.lib.sdsc import residue as residue_package
+from structman.lib import position_interactions
 from structman.base_utils.base_utils import pack, add_to_times
 from structman.base_utils.config_class import Config
 from structman.lib.database.database_core_functions import binningSelect, insert, select, update
@@ -275,10 +276,12 @@ def remote_insert_interface_residues(
     insert('RS_Structure_Interface', ['Structure', 'Interacting_Residue_Data'], structure_interface_values, config, locked=True, db_lock=db_lock)
 
 
-def background_insert_residues(value_lists, config: Config, locked=False, db_lock = None):
+def background_insert_residues(value_lists, config: Config, locked=False, db_lock = None, with_graphs: bool = False):
 
     for db_nr, values in enumerate(value_lists):
         columns = ['Structure_Id', 'Residue_Data', 'Interacting_Residue_Data', 'Simple_Class_Data']
+        if with_graphs:
+            columns.append('Interaction_Graph_Data')
         update(config, f'Structure_{db_nr}', columns, values, locked = locked, db_lock = db_lock)
 
 
@@ -288,7 +291,8 @@ def remote_insertResidues(
         interfaces: dict[str, dict[str, list[tuple[str, np.ndarray[np.float32]]]]],
         config: Config,
         locked: bool = True,
-        db_lock = None) -> None:
+        db_lock = None,
+        interaction_graphs: dict[str, dict[str, 'position_interactions.ChainGraph']] | None = None) -> None:
 
     if config.verbosity >= 4:
         t0 = time.time()
@@ -297,6 +301,10 @@ def remote_insertResidues(
         if config.verbosity >= 4:
             config.logger.info('insertResidues was called with an empty structural_analysis dict')
         return
+
+    # Only when the database has the column (repairDB.has_position_interaction_columns); a chain
+    # without a graph writes NULL.
+    with_graphs = interaction_graphs is not None and getattr(config, 'position_interactions_enabled', False)
 
     value_lists = [[] for _ in range(20)]
 
@@ -347,17 +355,23 @@ def remote_insertResidues(
             s_id = internal_s_id // 100
             db_nr = internal_s_id % 100
 
-            value_lists[db_nr].append((s_id, residue_data, if_data, simple_class_data))
+            row = (s_id, residue_data, if_data, simple_class_data)
+            if with_graphs:
+                graph = interaction_graphs.get(structure_id, {}).get(chain)
+                row += (None if graph is None else position_interactions.pack_chain_graph(graph),)
+            value_lists[db_nr].append(row)
 
     if config.verbosity >= 4:
         t1 = time.time()
         config.logger.info(f'Time for insertResidues part 1: {t1 - t0} {locked=} {db_lock=} {len(value_lists[0])=}')
 
-    background_insert_residues(value_lists, config, locked=True, db_lock=db_lock)
+    background_insert_residues(value_lists, config, locked=True, db_lock=db_lock, with_graphs=with_graphs)
     
 
 
-def remote_insert_classifications(value_lists, config: Config):
+def remote_insert_classifications(value_lists, config: Config, interacting_values = None):
+    """interacting_values, when given, holds per shard the Interacting_Positions blob (or None)
+    of every row of value_lists, in the same order; without it the column is not touched."""
     if config.verbosity >= 2:
         t1 = time.time()
 
@@ -366,6 +380,12 @@ def remote_insert_classifications(value_lists, config: Config):
             continue
         table = f'Position_{db_nr}'
         columns = ['Position_Id', 'Recommended_Structure_Data', 'Position_Data']
+        if interacting_values is not None:
+            blobs = interacting_values[db_nr]
+            if len(blobs) != len(values):
+                raise ValueError(f'{table}: {len(values)} positions but {len(blobs)} interacting position lists')
+            columns.append('Interacting_Positions')
+            values = [row + (blob,) for row, blob in zip(values, blobs)]
 
         update(config, table, columns, values, locked=True)
 
@@ -375,13 +395,62 @@ def remote_insert_classifications(value_lists, config: Config):
 
 
 
-def remote_insert_complexes(config: Config, values, compl_interaction_partners, ligand_dump):
-    stored_ligands, ligand_db = ligand_dump
-    if len(values) > 0:
-        insert('Complex', ['PDB', 'Resolution', 'Chains', 'Homooligomers', 'Chaintypes'], values, config, locked=True)
+def remote_insert_redundancy_clusters(values, config: Config):
+    """values: (Protein_Id, packed clusters of redundancy.pack_clusters) per protein, into
+    Protein.Redundancy_Clusters (structman/scripts/add_redundancy_clusters.sql)."""
+    update(config, 'Protein', ['Protein_Id', 'Redundancy_Clusters'], values, locked=True)
 
-        lig_values = []
-        update_ligands = []
+
+RCSB_LIGAND_URL = 'https://files.rcsb.org/ligands/view/{name}.cif'
+
+
+def ccd_smiles_inchi(name: str) -> tuple[str, str]:
+    """SMILES and InChI of a chemical component that the ligand files lack, from its CCD
+    definition at the RCSB (pdbx_chem_comp_descriptor); empty strings if it cannot be read."""
+    import io
+    import urllib.request
+    from structman.lib import mmcifParser
+
+    smiles = inchi = None
+    try:
+        with urllib.request.urlopen(RCSB_LIGAND_URL.format(name = name), timeout = 60) as response:
+            text = response.read().decode('utf-8', errors = 'replace')
+        extract = mmcifParser.extract_cif_categories(io.StringIO(text), ('pdbx_chem_comp_descriptor',), stop_category = None)
+        category_lines = extract.categories.get('pdbx_chem_comp_descriptor')
+        if category_lines is not None:
+            category = mmcifParser.parse_category('pdbx_chem_comp_descriptor', category_lines)
+            types = mmcifParser.category_column(category, 'type')
+            values = mmcifParser.category_column(category, 'descriptor')
+            for wanted in ('SMILES_CANONICAL', 'SMILES'):
+                if smiles is None and wanted in types:
+                    smiles = values[types.index(wanted)]
+            if 'InChI' in types:
+                inchi = values[types.index('InChI')]
+    except Exception:
+        pass
+    return smiles or '', inchi or ''
+
+
+def _ligand_name(name) -> str:
+    return name.decode('ascii') if isinstance(name, bytes) else name
+
+
+def remote_insert_complexes(config: Config, values, compl_interaction_partners, ligand_dump):
+    """Inserts the complexes of values, their new ligands and their RS_Ligand_Structure rows.
+    Returns the (Complex_Id, PDB, Resolution) rows of these complexes.
+
+    Only this chunk's complexes and ligand names are selected back: a parse task used to read the
+    whole Complex and Ligand tables, under the select lock, and hand all of it to the driver, so
+    the tasks queued on the lock one after another and the driver walked the whole table once per
+    task."""
+    if len(values) == 0:
+        return []
+    stored_ligands, ligand_db = ligand_dump
+    lig_values = []
+    update_ligands = []
+    if len(values) > 0:
+        insert('Complex', ['PDB', 'Resolution', 'Chains', 'Homooligomers', 'Chaintypes', 'Chain_Origins'], values, config, locked=True)
+
         new_ligands = set()
         for value_list in values:
             structure_id = value_list[0]
@@ -410,7 +479,7 @@ def remote_insert_complexes(config: Config, values, compl_interaction_partners, 
                         smiles = "[%s%s]" % (name[0], name[1:2].lower())
                     inchi = "InChI=1S/%s" % smiles
                 else:
-                    (smiles, inchi) = getSI(structure_id, name, res, chain, config.pdb_path, config)
+                    (smiles, inchi) = ccd_smiles_inchi(name)
                     update_ligands.append((name, smiles, inchi))
                 new_ligands.add(name)
                 lig_values.append((name, smiles, inchi))
@@ -425,14 +494,18 @@ def remote_insert_complexes(config: Config, values, compl_interaction_partners, 
             # There is a (or more than one) ligand that results in an sql error 1241. We need to find it, to figure out why.
             config.errorlog.add_error(f'Error trying inserting ligands {err=}\n {lig_values=}')
 
+    structure_ids = [value_list[0] for value_list in values]
+    ligand_names = {_ligand_name(iap[1]) for structure_id in structure_ids
+                    for iap in compl_interaction_partners[structure_id] if iap[0] == "Ligand"}
     stored_ligands = {}
-    results = select(config, ['Ligand_Id', 'Name'], 'Ligand', locked=True)
-    for row in results:
-        ligand_name = row[1]
-        stored_ligands[ligand_name] = row[0]
+    if ligand_names:
+        results = select(config, ['Ligand_Id', 'Name'], 'Ligand', in_rows={'Name': sorted(ligand_names)}, locked=True)
+        for row in results:
+            ligand_name = row[1]
+            stored_ligands[ligand_name] = row[0]
 
     values = []
-    results = select(config, ['Complex_Id', 'PDB', 'Resolution'], 'Complex', locked=True)
+    results = select(config, ['Complex_Id', 'PDB', 'Resolution'], 'Complex', in_rows={'PDB': structure_ids}, locked=True)
 
     for row in results:
         structure_id = row[1]
@@ -444,7 +517,7 @@ def remote_insert_complexes(config: Config, values, compl_interaction_partners, 
             ia_type = iap[0]
             if ia_type != "Ligand":
                 continue
-            name = iap[1]
+            name = _ligand_name(iap[1])
             if name == "UNK" or name == "UNX" or name not in stored_ligands:
                 continue
             lig_id = stored_ligands[name]

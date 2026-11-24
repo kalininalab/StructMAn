@@ -1,3 +1,4 @@
+import re
 import time
 import numpy as np
 from Bio import Align
@@ -195,10 +196,19 @@ def getSubPos(config: Config,
               ignore_gaps: bool = False,
               lock=None
               ) -> tuple[np.ndarray, np.ndarray]:
+    """The alignment in both directions.
+
+    sub_infos is indexed by protein position (1-based, slot 0 unused) and holds the residue
+    contig the position is aligned to, or -1. backmap is its inverse: indexed by residue
+    contig (1-based, the row space of Parse_Data, Residue_Data and the interface keys
+    (contig << 32) | contig_b; slot 0 unused), holding the aligned protein position or -1.
+    align() turns the backmap's positions into Position db ids, and the interface
+    aggregation reads it as backmap[contig].
+    """
     target_aligned_sequence = target_aligned_sequence.replace("\n", "")
     template_aligned_sequence = template_aligned_sequence.replace("\n", "")
 
-    backmap: list[int] = []
+    backmap = np.full(len(seq_res_map) + 1, -1, dtype=np.int32)
 
     align_map: list[None | tuple[tuple[int | bytes, str, int], str]] = [None]
     n = 0
@@ -216,13 +226,12 @@ def getSubPos(config: Config,
             aalist.append(char)
             if tem_char == '-':
                 align_map.append(((None, '-', -1), char))
-                backmap.append(-1)
             else:
                 if tem_n - 1 >= len(seq_res_map):
                     return ("Seq_res_map too short: %s, %s, %s" % (u_ac, tem_n, len(seq_res_map)))
                 #seqres = seq_res_map[tem_n - 1]
                 align_map.append(((seq_res_map[tem_n - 1], tem_char, tem_n), char))
-                backmap.append(tar_n)
+                backmap[tem_n] = tar_n
 
 
     error_count = 0
@@ -252,14 +261,31 @@ def getSubPos(config: Config,
     if error_count > 0:
         config.errorlog.add_warning(f'{error_count} number of warnings happed during getSubPos, representing warning message:\n{error_example}', lock=lock)
 
-    #print(len(backmap))
-
     # Residue numbers within one protein or template, so int32 is far more than
     # enough for both.
-    backmap = np.array(backmap, dtype=np.int32)
     sub_infos = np.array(sub_infos, dtype=np.int32)
 
     return (sub_infos, backmap)
+
+
+# called by serializedPipeline.align
+def backmap_to_position_ids(backmap: np.ndarray, pos_db_ids: np.ndarray) -> np.ndarray:
+    """getSubPos' backmap with the protein positions replaced by their Position db ids.
+
+    Still indexed by residue contig: the interface aggregation reads it as
+    db_backmap[contig]. pos_db_ids carries a -1 sentinel at index 0; its real ids start
+    at 1, matching the 1-based positions. Two kinds of entry have no position to point
+    at and are folded onto that sentinel, so they come out as the -1 the aggregation
+    side tests for:
+      - backmap holds -1 where a residue aligns to a gap (and in slot 0), and a raw -1
+        index would wrap onto the last position instead of reaching the sentinel.
+      - a protein only has Position objects up to its highest requested position, so
+        residues past that have no id.
+    Position db ids stay below 2**31.
+    """
+    position_indices = np.where(backmap < 0, 0, backmap)
+    position_indices[position_indices >= len(pos_db_ids)] = 0
+    return pos_db_ids[position_indices].astype(np.int32, copy = False)
 
 
 def getCovSI(full_length, target_seq, template_seq, count_gaps = False):
@@ -298,11 +324,85 @@ def init_bp_aligner_class(open_gap_score = -10.0, extend_gap_score = -0.5, penal
     return aligner
 
 
+# call_biopython_alignment reads these as their parent residues on both sides.
+_RARE_RESIDUE_TABLE = str.maketrans('UOJ', 'CKI')
+
+
+def compose_structural_mapping(
+        target_seq: str,
+        template_seq: str,
+        qm_map: np.ndarray,
+        q_contigs: np.ndarray,
+        t_contigs: np.ndarray):
+    """The protein mapped onto a template through its query model (foldseek.lolalign_stage).
+
+    qm_map is the protein's mapping onto the query model in the layout of sub_infos;
+    q_contigs/t_contigs are the aligned contigs of query model and template. Returns
+    (coverage, seq_id, sub_infos, backmap) as alignBioPython does, or None if nothing maps.
+
+    Coverage and identity: see mapping_statistics.
+    """
+    size = max(int(qm_map.max(initial = 0)), int(q_contigs.max(initial = 0))) + 1
+    qm_to_template = np.full(size, -1, dtype = np.int32)
+    qm_to_template[q_contigs] = t_contigs
+
+    sub_infos = np.full(len(target_seq) + 1, -1, dtype = np.int32)
+    mapped = qm_map > 0
+    sub_infos[mapped] = qm_to_template[qm_map[mapped]]
+    return mapping_statistics(target_seq, template_seq, sub_infos)
+
+
+def mapping_statistics(target_seq: str, template_seq: str, sub_infos: np.ndarray):
+    """(coverage, seq_id, sub_infos, backmap) of a mapping of the protein onto a template, as
+    alignBioPython reports them; None if nothing maps or the mapping is not collinear.
+
+    Coverage and identity are what getCovSI computes on the gapped strings of BPalign:
+    coverage = aligned pairs / alignment columns, which is pairs / (len(target) + len(template)
+    - pairs) whatever the order of the unaligned columns, and identity = identical pairs / pairs.
+    """
+    positions = np.flatnonzero(sub_infos > 0)
+    n_pairs = len(positions)
+    if n_pairs == 0:
+        return None
+    contigs = sub_infos[positions]
+    if np.any(np.diff(contigs) <= 0) or contigs[-1] > len(template_seq):
+        return None
+
+    backmap = np.full(len(template_seq) + 1, -1, dtype = np.int32)
+    backmap[contigs] = positions
+
+    target_codes = np.frombuffer(target_seq.translate(_RARE_RESIDUE_TABLE).encode('ascii', 'replace'), dtype = np.uint8)
+    template_codes = np.frombuffer(template_seq.translate(_RARE_RESIDUE_TABLE).encode('ascii', 'replace'), dtype = np.uint8)
+    identical = int((target_codes[positions - 1] == template_codes[contigs - 1]).sum())
+
+    seq_id = identical / n_pairs
+    coverage = n_pairs / (len(target_seq) + len(template_seq) - n_pairs)
+    return coverage, seq_id, sub_infos, backmap
+
+
+# Per substitution matrix alphabet: the characters the aligner rejects.
+_FOREIGN_LETTERS: dict[str, re.Pattern] = {}
+
+
+def _alignable(seq: str, alphabet: str | None) -> str:
+    """seq with the rare residues as their parents and every letter the aligner rejects as X."""
+    seq = seq.upper().translate(_RARE_RESIDUE_TABLE)
+    if alphabet is None:
+        return seq
+    pattern = _FOREIGN_LETTERS.get(alphabet)
+    if pattern is None:
+        pattern = re.compile(f'[^{re.escape(alphabet)}]')
+        _FOREIGN_LETTERS[alphabet] = pattern
+    return pattern.sub('X', seq)
+
+
 def call_biopython_alignment(target_seq, template_seq, aligner_class = None):
     if aligner_class is None:
         aligner_class = init_bp_aligner_class()
-    target_seq = target_seq.replace('U', 'C').replace('O', 'K').replace('J', 'I')
-    template_seq = template_seq.replace('U', 'C').replace('O', 'K').replace('J', 'I')
+    matrix = aligner_class.substitution_matrix
+    alphabet = ''.join(matrix.alphabet) if matrix is not None else None
+    target_seq = _alignable(target_seq, alphabet)
+    template_seq = _alignable(template_seq, alphabet)
     alignments = aligner_class.align(target_seq, template_seq)
     target_aligned_sequence, template_aligned_sequence = alignments[0][0:2]
     return target_aligned_sequence, template_aligned_sequence

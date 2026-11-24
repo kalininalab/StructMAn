@@ -3,8 +3,9 @@
 Structure ids are the part of a search DB target id before the ':' (see MMseqs2.search_databases):
 
     1A04-2                      PDB biological assembly (mmcifParser.make_assembly_id): the
-                                assembly file of the local mirror, else the RCSB's
-    AF-P12345-F1                AlphaFold DB monomer          SQL database afdb_mmcif
+                                assembly file of the local mirror, else the RCSB's (cached)
+    AF-P12345-F1                AlphaFold DB monomer          SQL database afdb_mmcif, else the
+                                                              AlphaFold DB at the EBI (afdb_online)
     afdb_homo_<id>              AlphaFold homodimer           SQL database afdb_homo_mmcif
     afdb_hetero_<id>            AlphaFold heterodimer         SQL database afdb_hetero_mmcif
     P40200_S0__P49961_S0__AF    complex model                 <complex_model_db_path>_mmcif files
@@ -13,7 +14,8 @@ Structure ids are the part of a search DB target id before the ':' (see MMseqs2.
 The models of the SQL databases and the complex models were converted to mmCIF and got their RINs
 in `structman update model_dbs` (structman.scripts.createModelDbs); the RINs of the assemblies are
 the RIN DB of `structman update rindb` (structman.scripts.createAssemblyRinDb). A structure whose
-RIN is missing gets one computed on the spot with structman.lib.rin_engine.
+RIN is missing gets one computed on the spot with structman.lib.rin_engine. Downloaded structures
+and the RINs computed from them are kept in the structure cache (structure_cache.py).
 
 Worker processes import this module; it keeps structman.base_utils.base_utils out of its imports.
 """
@@ -27,7 +29,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 
-from structman.lib import mmcifParser
+from structman.lib import afdb_online, mmcifParser, structure_cache
 
 KIND_PDB_ASSEMBLY = 'pdb_assembly'
 KIND_AFDB = 'afdb'
@@ -35,9 +37,13 @@ KIND_AFDB_HOMO = 'afdb_homo'
 KIND_AFDB_HETERO = 'afdb_hetero'
 KIND_COMPLEX_MODEL = 'complex_model'
 KIND_CUSTOM = 'custom'
+# MODELLER models of input proteins, query structures of the LoLalign stage (modelling.py). They
+# live for one run in config.homology_model_folder as <id>.cif.
+KIND_HOMOLOGY_MODEL = 'homology_model'
+HOMOLOGY_MODEL_PREFIX = 'homology_model_'
 
 SQL_MODEL_KINDS = frozenset((KIND_AFDB, KIND_AFDB_HOMO, KIND_AFDB_HETERO))
-MODEL_KINDS = frozenset((KIND_AFDB, KIND_AFDB_HOMO, KIND_AFDB_HETERO, KIND_COMPLEX_MODEL, KIND_CUSTOM))
+MODEL_KINDS = frozenset((KIND_AFDB, KIND_AFDB_HOMO, KIND_AFDB_HETERO, KIND_COMPLEX_MODEL, KIND_CUSTOM, KIND_HOMOLOGY_MODEL))
 
 # Models carry no experimental resolution; they are treated like a 2 A structure, as before.
 MODEL_RESOLUTION = 2.0
@@ -71,6 +77,8 @@ def kind_of(structure_id: str, config = None) -> str | None:
     """
     if config is not None and custom_structure_file(structure_id, config) is not None:
         return KIND_CUSTOM
+    if structure_id.startswith(HOMOLOGY_MODEL_PREFIX):
+        return KIND_HOMOLOGY_MODEL
     if mmcifParser.is_assembly_id(structure_id):
         return KIND_PDB_ASSEMBLY
     if structure_id.startswith('afdb_homo_'):
@@ -100,6 +108,12 @@ class MmcifSource:
     text: str | None = None
     # The path is the assembly file of the local PDB mirror (a RIN computed from it may be stored).
     mirror_file: bool = False
+    # The path is a file of the structure cache (a RIN computed from it is cached as well).
+    cache_file: bool = False
+    # SQL models fetched with mmcif_source(with_rin=True): the stored RIN came in the same select
+    # (rin_fetched), still encoded; None when the model has none.
+    rin_fetched: bool = False
+    rin_blob: bytes | None = None
 
     def open_lines(self):
         """The file's lines, as a context manager."""
@@ -124,8 +138,12 @@ def _read_text(path: str) -> str:
         return f.read()
 
 
-def mmcif_source(structure_id: str, config) -> MmcifSource | None:
-    """The mmCIF of a structure; None if it cannot be found."""
+def mmcif_source(structure_id: str, config, with_rin: bool = False) -> MmcifSource | None:
+    """The mmCIF of a structure; None if it cannot be found.
+
+    with_rin: an SQL model brings its stored RIN along, in the same select (rin_document then
+    needs none of its own).
+    """
     kind = kind_of(structure_id, config)
 
     if kind == KIND_PDB_ASSEMBLY:
@@ -136,17 +154,43 @@ def mmcif_source(structure_id: str, config) -> MmcifSource | None:
             path = mmcifParser.assembly_file_path(pdb_path, pdb_id, assembly_nr)
             if os.path.isfile(path):
                 return MmcifSource(structure_id, kind, path = path, mirror_file = True)
+        cached = structure_cache.assembly_path(config, pdb_id, assembly_nr)
+        if cached is not None and os.path.isfile(cached):
+            return MmcifSource(structure_id, kind, path = cached, cache_file = True)
         text = assembly_retrieval.download_assembly(pdb_id, assembly_nr, config)
         if text is None:
             return None
+        if cached is not None and os.path.isfile(cached):
+            return MmcifSource(structure_id, kind, path = cached, cache_file = True)
         return MmcifSource(structure_id, kind, text = text)
+
+    if kind == KIND_AFDB and afdb_online.enabled(config):
+        path, text = afdb_online.model_file(structure_id, config)
+        if path is not None:
+            return MmcifSource(structure_id, kind, path = path, cache_file = True)
+        if text is not None:
+            return MmcifSource(structure_id, kind, text = text)
+        return None
 
     if kind in SQL_MODEL_KINDS:
         from structman.lib.database import afdb_retrieval
+        if with_rin:
+            fetched = afdb_retrieval.get_model_mmcif_and_rin(structure_id, config)
+            if fetched is None:
+                return None
+            text, rin_blob = fetched
+            return MmcifSource(structure_id, kind, text = text, rin_fetched = True, rin_blob = rin_blob)
         text = afdb_retrieval.get_model_mmcif(structure_id, config)
         if text is None:
             return None
         return MmcifSource(structure_id, kind, text = text)
+
+    if kind == KIND_HOMOLOGY_MODEL:
+        folder = getattr(config, 'homology_model_folder', None)
+        path = os.path.join(folder, f'{structure_id}.cif') if folder else None
+        if path is None or not os.path.isfile(path):
+            return None
+        return MmcifSource(structure_id, kind, path = path)
 
     if kind == KIND_COMPLEX_MODEL:
         path = f'{complex_model_stem(structure_id, config)}.cif.gz'
@@ -163,6 +207,23 @@ def mmcif_source(structure_id: str, config) -> MmcifSource | None:
         return MmcifSource(structure_id, kind, text = cif_text)
 
     return None
+
+
+def mmcif_sources(structure_ids: list[str], config) -> dict[str, MmcifSource | None]:
+    """mmcif_source for many structures, with the SQL models fetched in one select per table."""
+    sql_kinds = {structure_id: kind for structure_id in structure_ids
+                 if (kind := kind_of(structure_id, config)) in SQL_MODEL_KINDS and not (kind == KIND_AFDB and afdb_online.enabled(config))}
+    sources: dict[str, MmcifSource | None] = {}
+    if sql_kinds:
+        from structman.lib.database import afdb_retrieval
+        texts = afdb_retrieval.get_model_mmcifs(list(sql_kinds), config)
+        for structure_id, kind in sql_kinds.items():
+            text = texts.get(structure_id)
+            sources[structure_id] = None if text is None else MmcifSource(structure_id, kind, text = text)
+    for structure_id in structure_ids:
+        if structure_id not in sources:
+            sources[structure_id] = mmcif_source(structure_id, config)
+    return sources
 
 
 # ---------------------------------------------------------------------------------------------
@@ -182,10 +243,14 @@ def stored_rin_document(structure_id: str, kind: str, config) -> dict | None:
 
     if kind == KIND_PDB_ASSEMBLY:
         folder = assembly_rin_db_folder(config)
-        if folder is None:
-            return None
-        path = storage.rin_file_path(folder, structure_id)
-        return storage.read_rin(path) if os.path.isfile(path) else None
+        if folder is not None:
+            path = storage.rin_file_path(folder, structure_id)
+            if os.path.isfile(path):
+                return storage.read_rin(path)
+        return _cached_rin(structure_id, config)
+
+    if kind == KIND_AFDB and afdb_online.enabled(config):
+        return _cached_rin(structure_id, config)
 
     if kind in SQL_MODEL_KINDS:
         from structman.lib.database import afdb_retrieval
@@ -196,6 +261,18 @@ def stored_rin_document(structure_id: str, kind: str, config) -> dict | None:
         return storage.read_rin(path) if os.path.isfile(path) else None
 
     return None
+
+
+def _cached_rin(structure_id: str, config) -> dict | None:
+    from structman.lib.rin_engine import storage
+    path = structure_cache.rin_path(config, structure_id)
+    if path is None or not os.path.isfile(path):
+        return None
+    try:
+        return storage.read_rin(path)
+    except (OSError, ValueError) as err:
+        config.errorlog.add_warning(f'Could not read the cached RIN {path}: {err}')
+        return None
 
 
 def compute_rin_document(source: MmcifSource) -> dict:
@@ -211,10 +288,14 @@ def compute_rin_document(source: MmcifSource) -> dict:
 def rin_document(source: MmcifSource, config, compute_missing: bool = True) -> dict | None:
     """The RIN document of a structure: the stored one, else one computed now.
 
-    A RIN computed from an assembly file of the local mirror is written to the RIN DB, so the next
-    run finds it.
+    A RIN computed from an assembly file of the local mirror is written to the RIN DB, one computed
+    from a file of the structure cache to the cache, so the next run finds it.
     """
-    document = stored_rin_document(source.structure_id, source.kind, config)
+    if source.rin_fetched:
+        from structman.lib.rin_engine import storage
+        document = None if source.rin_blob is None else storage.decode(source.rin_blob)
+    else:
+        document = stored_rin_document(source.structure_id, source.kind, config)
     if document is not None or not compute_missing:
         return document
 
@@ -230,6 +311,14 @@ def rin_document(source: MmcifSource, config, compute_missing: bool = True) -> d
                 storage.write_rin(storage.rin_file_path(folder, source.structure_id), document)
             except OSError as err:
                 config.errorlog.add_warning(f'Could not store the RIN of {source.structure_id}: {err}')
+    elif source.cache_file:
+        path = structure_cache.rin_path(config, source.structure_id)
+        if path is not None:
+            from structman.lib.rin_engine import storage
+            try:
+                storage.write_rin(path, document)
+            except OSError as err:
+                config.errorlog.add_warning(f'Could not cache the RIN of {source.structure_id}: {err}')
     return document
 
 
@@ -313,18 +402,41 @@ def chain_names_from_header(extract: mmcifParser.CategoryExtract) -> dict[str, s
     return chain_names
 
 
+def _header_lines(lines):
+    """The lines of an entry file in front of its _atom_site category."""
+    head = []
+    for line in lines:
+        if line.startswith('_atom_site.'):
+            # The loop_ that opens the category belongs to it.
+            if head and head[-1].strip() == 'loop_':
+                head.pop()
+            break
+        head.append(line)
+    return head
+
+
 def _download_entry_header(pdb_id: str, config) -> mmcifParser.CategoryExtract | None:
-    """The header categories of an entry from the RCSB, reading the download only up to _atom_site."""
+    """The header categories of an entry from the RCSB, reading the download only up to _atom_site.
+    The header part is kept in the structure cache."""
+    cached = structure_cache.header_path(config, pdb_id)
+    if cached is not None and os.path.isfile(cached):
+        try:
+            return mmcifParser.read_cif_categories(cached, ENTRY_HEADER_CATEGORIES, required = ())
+        except (OSError, ValueError) as err:
+            config.errorlog.add_warning(f'Could not read the cached header {cached}: {err}')
+
     url = RCSB_ENTRY_URL.format(pdb_id = pdb_id.upper())
+    request = urllib.request.Request(url, headers = {'User-Agent': structure_cache.USER_AGENT})
     try:
-        with urllib.request.urlopen(urllib.request.Request(url), timeout = DOWNLOAD_TIMEOUT) as response:
+        with urllib.request.urlopen(request, timeout = DOWNLOAD_TIMEOUT) as response:
             with gzip.GzipFile(fileobj = response) as unzipped:
-                lines = io.TextIOWrapper(unzipped, encoding = 'utf-8', errors = 'replace')
-                return mmcifParser.extract_cif_categories(lines, ENTRY_HEADER_CATEGORIES, stop_category = 'atom_site')
+                head = _header_lines(io.TextIOWrapper(unzipped, encoding = 'utf-8', errors = 'replace'))
     except (urllib.error.URLError, OSError, ValueError) as err:
         if getattr(config, 'verbosity', 0) >= 3 and getattr(config, 'logger', None) is not None:
             config.logger.info(f'Could not download the header of {pdb_id} ({url}): {err}')
         return None
+    structure_cache.store(cached, gzip.compress(''.join(head).encode('utf-8'), compresslevel = 6), config)
+    return mmcifParser.extract_cif_categories(head, ENTRY_HEADER_CATEGORIES, required = (), stop_category = 'atom_site')
 
 
 def entry_header(pdb_id: str, config) -> EntryHeader:

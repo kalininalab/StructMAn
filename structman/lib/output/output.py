@@ -4,14 +4,9 @@ import time
 
 from structman.lib import babel
 from structman.lib.database import database
-
-try:
-    from structman.lib import modelling
-except:
-    pass
 from structman.lib.output import classification as classification_package
 from structman.lib.output import alignments as alignments_package
-from structman.base_utils.config_class import Config
+from structman.base_utils.config_class import Config, output_name
 
 
 def makeDiffDict(f):
@@ -124,9 +119,7 @@ def main(sess_id, output_path, config: Config):
     pathdiff = config.pathdiff
     do_modelling = config.do_modelling
     ligand_file = config.ligand_file
-    multi_modelling = config.multi_modelling
 
-    mod_per_gene = config.mod_per_gene
     infile = ''
     tanimoto_cutoff = config.tanimoto_cutoff
     distance_threshold = config.milieu_threshold
@@ -143,18 +136,18 @@ def main(sess_id, output_path, config: Config):
 
     db.close()
 
-    session_name = (infile.rsplit("/", 1)[1]).rsplit(".", 1)[0]
+    # The stem of every output file: the input's name and the search mode.
+    session_name = output_name((infile.rsplit("/", 1)[1]).rsplit(".", 1)[0], config.search_mode)
 
     t0 = time.time()
 
-    # Per-position classification and recommended residue for the alignment
-    # matrices; None when the classification output is skipped, and then
-    # create_alignment_matrices collects it itself.
-    alignment_annotations = None
+    # classificationOutput writes the alignment matrices alongside its tables (protein_outputs);
+    # without it they are written on their own below.
+    matrices_written = False
 
     if classification and not config.skip_main_output_generation:
         t00 = time.time()
-        alignment_annotations = classification_package.classificationOutput(config, output_path, session_name, session_id)
+        matrices_written = classification_package.classificationOutput(config, output_path, session_name, session_id)
         t01 = time.time()
         if config.verbosity >= 2:
             config.logger.info(f"Time for classificationOutput: {t01 - t00}")
@@ -166,10 +159,9 @@ def main(sess_id, output_path, config: Config):
             config.logger.info(f"Time for producing classification distributions: {t02 - t01}")
 
 
-    if config.fetch_alignments:
+    if config.fetch_alignments and not matrices_written:
         t03 = time.time()
-        alignments_package.create_alignment_matrices(
-            config, session_id, output_path, position_annotations=alignment_annotations)
+        alignments_package.create_alignment_matrices(config, session_id, output_path)
         if config.verbosity >= 2:
             config.logger.info(f"Time for create_alignment_matrices: {time.time() - t03}")
 
@@ -221,11 +213,12 @@ def main(sess_id, output_path, config: Config):
 
 
     if do_modelling:
-        modelling.massModel(session_id, db, cursor, output_path, total_models=0, model_per_gene=int(mod_per_gene), multiple_mutations=multi_modelling)
+        # Modelling works on PDB format templates and is not part of the mmCIF pipeline.
+        config.errorlog.add_warning('do_modelling is set, but modelling is not available in the mmCIF pipeline; skipped')
 
     t4 = time.time()
     if config.verbosity >= 2:
-        config.logger.info(f"Time for massModel: {t4 - t3}")
+        config.logger.info(f"Time for the (skipped) modelling check: {t4 - t3}")
 
     cursor.close()
     db.close()

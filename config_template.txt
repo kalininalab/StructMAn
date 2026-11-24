@@ -1,24 +1,34 @@
 [user]
+# Local installs keep their database in an SQLite file (db_address=-); a MySQL server is used with
+# db_address=<host> and the db_* keys below. install.sh fills the empty keys.
+db_address=
 db_user_name=
 db_password=
 db_name=
-mmseqs_tmp_folder=
-mail=
-
-db_address=
+local_db_path=
 mapping_db=
 
 verbosity=1
 
+# Work folder of MMseqs2, foldseek and the lock files of the database writes.
+mmseqs_tmp_folder=
 mmseqs2_path=mmseqs
+dssp_path=
 
-pdb_path=
-path_to_model_db=
-rin_db_path=
+# Structural alignment of the proteins to their hits with foldseek's LoLalign (needs a foldseek
+# master build, e.g. https://mmseqs.com/foldseek/foldseek-linux-avx2.tar.gz); nw: sequence alignment.
+alignment_method=lolalign
+foldseek_path=foldseek
+
+# The search DBs (structman update fetch_data) are kept next to mmseqs2_db_path.
 mmseqs2_db_path=
-mmseqs2_model_db_path=
+# Downloaded PDB assemblies and AlphaFold models, and the RINs computed from them.
+structure_cache_path=
+# AlphaFold models from the AlphaFold DB at the EBI (there is no local AlphaFold model database).
+afdb_online=True
+# Where structman update fetch_data downloads from; empty: the Zenodo record of the package.
+data_release_url=
 
-microminer_exe=
-microminer_db=
-
-iupred_path=
+# Local mirrors, for installs that have them; empty: structures are downloaded.
+pdb_path=
+rin_db_path=

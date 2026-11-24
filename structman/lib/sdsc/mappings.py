@@ -636,6 +636,47 @@ def finalize_profile_columns_span(
 
 
 @njit(cache=True)
+def accumulate_profile_presence(
+    matrix: np.ndarray,
+    left: int,
+    right: int,
+    qualities: np.ndarray,
+    present: np.ndarray,
+    total: np.ndarray,
+    ) -> None:
+    # How often each profile cell occurs: per cell the quality of the rows whose degree (the even
+    # columns of the span) is > 0, and in total[0] the quality of the rows that have a profile at
+    # all - any value that is not NaN. A mapping without a RIN has none, so it counts in neither;
+    # every residue of a RIN has neighbour contacts. Streaming: the arrays are added to.
+    n_cells = (right - left) // 2
+    for row in range(matrix.shape[0]):
+        qual = qualities[row]
+        has_profile = False
+        for cell in range(n_cells):
+            value = matrix[row, left + 2 * cell]
+            if value == value:
+                has_profile = True
+                if value > 0.0:
+                    present[cell] += qual
+        if has_profile:
+            total[0] += qual
+
+
+def profile_presence_from(present: np.ndarray, total: float) -> list | None:
+    """The presence fractions of the profile cells; None when no mapping had a RIN."""
+    if not total > 0.0:
+        return None
+    return (present / total).tolist()
+
+
+def profile_presence_of_span(matrix: np.ndarray, left: int, right: int, qualities: np.ndarray) -> list | None:
+    present = np.zeros((right - left) // 2, dtype=np.float64)
+    total = np.zeros(1, dtype=np.float64)
+    accumulate_profile_presence(matrix, left, right, qualities, present, total)
+    return profile_presence_from(present, total[0])
+
+
+@njit(cache=True)
 def weight_float_no_conf(
     values: np.ndarray,
     qualities: np.ndarray,
@@ -852,27 +893,6 @@ class Feature_set(Slotted_obj):
         for _ in self.__slots__:
             unweighted_feature_dicts.append([])
         return unweighted_feature_dicts
-
-class Microminer_features(Feature_set):
-    __slots__ = [
-        'Backbone_RMSD_seq_id_high_weight', 'All_atom_RMSD_seq_id_high_weight', 'nof_site_residue_seq_id_high_weight', 'Site_LDDT_seq_id_high_weight',
-        'Backbone_RMSD_seq_id_low_weight', 'All_atom_RMSD_seq_id_low_weight', 'nof_site_residue_seq_id_low_weight', 'Site_LDDT_seq_id_low_weight',
-        'Backbone_RMSD_seq_id_greater_90', 'All_atom_RMSD_seq_id_greater_90', 'nof_site_residue_seq_id_greater_90', 'Site_LDDT_seq_id_greater_90',
-        'Backbone_RMSD_seq_id_between_50_and_90', 'All_atom_RMSD_seq_id_between_50_and_90', 'nof_site_residue_seq_id_between_50_and_90', 'Site_LDDT_seq_id_between_50_and_90',
-        'Backbone_RMSD_seq_id_lower_50', 'All_atom_RMSD_seq_id_lower_50', 'nof_site_residue_seq_id_lower_50', 'Site_LDDT_seq_id_lower_50',
-        'Backbone_RMSD_site_id_greater_99', 'All_atom_RMSD_site_id_greater_99', 'nof_site_residue_site_id_greater_99', 'Site_LDDT_site_id_greater_99',
-        'Backbone_RMSD_site_id_between_70_and_99', 'All_atom_RMSD_site_id_between_70_and_99', 'nof_site_residue_site_id_between_70_and_99', 'Site_LDDT_site_id_between_70_and_99',
-        'Backbone_RMSD_site_id_lower_70', 'All_atom_RMSD_site_id_lower_70', 'nof_site_residue_site_id_lower_70', 'Site_LDDT_site_id_lower_70',
-        'Backbone_RMSD_seq_id_greater_90_site_id_greater_99', 'All_atom_RMSD_seq_id_greater_90_site_id_greater_99', 'nof_site_residue_seq_id_greater_90_site_id_greater_99', 'Site_LDDT_seq_id_greater_90_site_id_greater_99',
-        'Backbone_RMSD_seq_id_between_50_and_90_site_id_greater_99', 'All_atom_RMSD_seq_id_between_50_and_90_site_id_greater_99', 'nof_site_residue_seq_id_between_50_and_90_site_id_greater_99', 'Site_LDDT_seq_id_between_50_and_90_site_id_greater_99',
-        'Backbone_RMSD_seq_id_lower_50_site_id_greater_99', 'All_atom_RMSD_seq_id_lower_50_site_id_greater_99', 'nof_site_residue_seq_id_lower_50_site_id_greater_99', 'Site_LDDT_seq_id_lower_50_site_id_greater_99',
-        'Backbone_RMSD_seq_id_greater_90_site_id_between_70_and_99', 'All_atom_RMSD_seq_id_greater_90_site_id_between_70_and_99', 'nof_site_residue_seq_id_greater_90_site_id_between_70_and_99', 'Site_LDDT_seq_id_greater_90_site_id_between_70_and_99',
-        'Backbone_RMSD_seq_id_between_50_and_90_site_id_between_70_and_99', 'All_atom_RMSD_seq_id_between_50_and_90_site_id_between_70_and_99', 'nof_site_residue_seq_id_between_50_and_90_site_id_between_70_and_99', 'Site_LDDT_seq_id_between_50_and_90_site_id_between_70_and_99',
-        'Backbone_RMSD_seq_id_lower_50_site_id_between_70_and_99', 'All_atom_RMSD_seq_id_lower_50_site_id_between_70_and_99', 'nof_site_residue_seq_id_lower_50_site_id_between_70_and_99', 'Site_LDDT_seq_id_lower_50_site_id_between_70_and_99',
-        'Backbone_RMSD_seq_id_greater_90_site_id_lower_70', 'All_atom_RMSD_seq_id_greater_90_site_id_lower_70', 'nof_site_residue_seq_id_greater_90_site_id_lower_70', 'Site_LDDT_seq_id_greater_90_site_id_lower_70',
-        'Backbone_RMSD_seq_id_between_50_and_90_site_id_lower_70', 'All_atom_RMSD_seq_id_between_50_and_90_site_id_lower_70', 'nof_site_residue_seq_id_between_50_and_90_site_id_lower_70', 'Site_LDDT_seq_id_between_50_and_90_site_id_lower_70',
-        'Backbone_RMSD_seq_id_lower_50_site_id_lower_70', 'All_atom_RMSD_seq_id_lower_50_site_id_lower_70', 'nof_site_residue_seq_id_lower_50_site_id_lower_70', 'Site_LDDT_seq_id_lower_50_site_id_lower_70'
-    ]
 
 class Structural_features(Feature_set):
     __slots__ = [
@@ -1104,8 +1124,11 @@ class Integrated_features(Feature_set):
             self.sc_rsa_change_score = 1
 
 class RIN_based_features(Feature_set):
+    # profile_presence: per profile cell the quality-weighted fraction of the mapped structures
+    # (with a RIN) in which it occurs, see accumulate_profile_presence. Last, so that the indices
+    # of the per-slot lists of the object path stay as they were.
     __slots__ = [
-        'profile', 'centralities', 'inflow_values'
+        'profile', 'centralities', 'inflow_values', 'profile_presence'
     ]
     
     def add_to_output_object(self, output_object):
@@ -1126,36 +1149,14 @@ class RIN_based_features(Feature_set):
             except:
                 output_object.add_value(feature_name, None)
 
-        # The profile is the flat list rin.stored_profile_from_encoded produces, so
-        # the 66 values below are indexed straight out of it. They used to walk four
-        # levels of string dispatch into the object tree per value, which was 86% of
-        # this method and ran once per SNV.
-        if self.profile is None:
-            for feature_name in rin.PROFILE_OUTPUT_FEATURE_NAMES:
-                output_object.add_value(feature_name, '-')
-        else:
-            # as_stored_profile, because a row packed by an older version still
-            # decodes into the object tree.
-            profile = rin.as_stored_profile(self.profile)
-            for (score_name, degree_name, hbond_name,
-                 score_indices, degree_indices, hbond_index) in rin.PROFILE_OUTPUT_LAYOUT:
-
-                # getCombiScore nansummed these three, which is a plain sum with the
-                # NaNs dropped - and 0.0 when all three are missing, as nansum gives.
-                combi_score = 0.0
-                for index in score_indices:
-                    value = profile[index]
-                    if value == value:
-                        combi_score += value
-                output_object.add_value(score_name, combi_score)
-
-                # Degrees were truncated to int on the way in, so this stays an int
-                # sum and formats without a decimal point, the way it always did.
-                output_object.add_value(
-                    degree_name,
-                    profile[degree_indices[0]] + profile[degree_indices[1]] + profile[degree_indices[2]])
-
-                output_object.add_value(hbond_name, profile[hbond_index])
+        # Every profile cell as a value and a presence, plus the degrees per side and partner:
+        # rin.PROFILE_OUTPUT_FEATURE_NAMES, 696 columns, written as one block.
+        values = rin.profile_output_values(getattr(self, 'profile', None), getattr(self, 'profile_presence', None))
+        try:
+            output_object.add_block(rin.PROFILE_OUTPUT_FEATURE_NAMES, values)
+        except AttributeError:
+            for feature_name, value in zip(rin.PROFILE_OUTPUT_FEATURE_NAMES, values):
+                output_object.add_value(feature_name, value)
 
     def weight_from_encoded(self, matrix: np.ndarray, qualities: np.ndarray):
         # Matrix equivalent of weight(). The centralities and inflow values live
@@ -1165,6 +1166,7 @@ class RIN_based_features(Feature_set):
         times = []
         ti = time.time()
 
+        self.profile_presence = None
         self.centralities = None
         if matrix.shape[0] > 0:
             left, right = CENTRALITIES_SPAN
@@ -1203,6 +1205,7 @@ class RIN_based_features(Feature_set):
         weighted_encoded_profile = weight_profile_columns_span(matrix, left, right, qualities, 0., 0.)
 
         self.profile = rin.stored_profile_from_encoded(weighted_encoded_profile)
+        self.profile_presence = profile_presence_of_span(matrix, left, right, qualities)
 
         ti = add_to_times(times, ti, f'weight profile columns {(matrix.shape[0], right - left)=}')
 
@@ -1216,6 +1219,7 @@ class RIN_based_features(Feature_set):
         unweighted_profiles: list[np.ndarray] = unweighted_dicts[0]
         unweighted_inflow_values = unweighted_dicts[2]
 
+        self.profile_presence = None
         self.centralities = None
 
         total_qual: float = 0.0
@@ -1301,11 +1305,12 @@ class RIN_based_features(Feature_set):
         if weight_profiles_mat.ndim != 2:
             raise IndexError(f'no interaction profiles to weight: {weight_profiles_mat.shape=}')
 
-        weighted_encoded_profile = weight_profile_columns(
-            weight_profiles_mat, np.array(weight_quals, dtype=np.float64), 0., 0.)
-        #print(f'{len(unweighted_profiles)=} {weight_quals=} {weighted_encoded_profile=}')
+        weight_quals_array = np.array(weight_quals, dtype=np.float64)
+        weighted_encoded_profile = weight_profile_columns(weight_profiles_mat, weight_quals_array, 0., 0.)
 
         self.profile = rin.stored_profile_from_encoded(weighted_encoded_profile)
+        self.profile_presence = profile_presence_of_span(
+            weight_profiles_mat, 0, weight_profiles_mat.shape[1], weight_quals_array)
 
         ti = add_to_times(times, ti, f'weight profile columns {weight_profiles_mat.shape=}')
 
@@ -1417,14 +1422,14 @@ def _rank_mappings(qualities, seq_ids, aa_ids, class_codes, structure_ranks,
 class EncodedWeightingState:
     """One position's aggregation, accumulated batch by batch instead of in one shot.
 
-    weight_all's encoded path reduces a (mappings x 195) matrix down to ~44 scalars, a
-    centrality and inflow vector and a 132-wide profile. Every one of those reductions is
+    weight_all's encoded path reduces a (mappings x ENCODED_ROW_LEN) matrix down to ~44
+    scalars, a centrality and inflow vector and the 672-wide profile. Every one of those reductions is
     a running (numerator, denominator) or (count, total), so a protein's annotations can
     be decoded in batches and folded in as they come - which is the point: holding the
     whole matrix cost up to 8.6 GiB on a whole-PDB protein.
 
-    The state is sized by columns, never by mappings: about 5 KB per position, so even a
-    1800-residue protein keeps under 10 MB of it. What is *not* here is the handful of
+    The state is sized by columns, never by mappings: about 17 KB per position (14 KB of it
+    the profile and its presence), so even a 1800-residue protein keeps about 30 MB of it. What is *not* here is the handful of
     per-mapping values the recommendation needs; Mappings retains those as thin columns,
     because set_recommended_residues runs after the aggregated class is known and so
     cannot be folded into the accumulation.
@@ -1435,7 +1440,8 @@ class EncodedWeightingState:
                  'surface_nom', 'surface_denom', 'bool_true', 'prob_present',
                  'cat_seen', 'cat_weights', 'cat_n_seen', 'cat_overflow',
                  'cent_acc', 'cent_qual', 'inflow_acc', 'inflow_qual',
-                 'profile_nom', 'profile_denom', 'profile_any')
+                 'profile_nom', 'profile_denom', 'profile_any',
+                 'profile_present', 'profile_qual')
 
     def __init__(self):
         layout = _STRUCTURAL_COLUMN_LAYOUT
@@ -1469,6 +1475,8 @@ class EncodedWeightingState:
         self.profile_nom = np.zeros(span, dtype=np.float64)
         self.profile_denom = np.zeros(span, dtype=np.float64)
         self.profile_any = np.zeros(span, dtype=np.uint8)
+        self.profile_present = np.zeros(span // 2, dtype=np.float64)
+        self.profile_qual = np.zeros(1, dtype=np.float64)
 
     def accumulate(self, matrix: np.ndarray, qualities: np.ndarray, covs: np.ndarray,
                    config) -> None:
@@ -1501,6 +1509,8 @@ class EncodedWeightingState:
         profile_left, profile_right = PROFILE_SPAN
         accumulate_profile_columns_span(matrix, profile_left, profile_right, qualities, 0.,
                                         self.profile_nom, self.profile_denom, self.profile_any)
+        accumulate_profile_presence(matrix, profile_left, profile_right, qualities,
+                                    self.profile_present, self.profile_qual)
 
     def apply_structural(self, structural_features) -> None:
         """Set what set_values_from_encoded sets, from the accumulated state."""
@@ -1552,6 +1562,7 @@ class EncodedWeightingState:
     def apply_rin(self, rin_based_features) -> np.ndarray | None:
         """Set what weight_from_encoded sets; returns the encoded profile, or None when
         no mapping contributed centralities - the same early exit weight() has."""
+        rin_based_features.profile_presence = None
         rin_based_features.centralities = None
         if self.n_rows > 0:
             total_qual = self.cent_qual[0]
@@ -1579,6 +1590,7 @@ class EncodedWeightingState:
         weighted_encoded_profile = finalize_profile_columns_span(
             self.profile_nom, self.profile_denom, self.profile_any, 0.)
         rin_based_features.profile = rin.stored_profile_from_encoded(weighted_encoded_profile)
+        rin_based_features.profile_presence = profile_presence_from(self.profile_present, self.profile_qual[0])
         return weighted_encoded_profile
 
 
@@ -1586,7 +1598,7 @@ class MappingIds:
     """(pdb_id, chain, res_nr) per mapping, built on demand from two int32 columns.
 
     The aggregation loop knows a mapping as an annotation index and a residue contig
-    index; the triple is what the recommendation output and calc_mm_features read.
+    index; the triple is what the recommendation output reads.
     Materialising it per mapping cost about 92 B times positions times annotations -
     0.95 GiB for a protein with 37k annotations, held for that protein's whole
     position loop - while only the first few entries of each position's
@@ -1596,8 +1608,7 @@ class MappingIds:
     (aggregation._gather_structure_columns), held by reference, so every position of
     the protein shares one copy of the strings.
 
-    Indexable and sized like the list it replaces, so every reader - including
-    calc_mm_features walking recommendation_order - is unchanged.
+    Indexable and sized like the list it replaces, so every reader is unchanged.
     """
 
     __slots__ = ('anno_index', 'res_contig', 'structure_ids', 'chains')
@@ -1620,11 +1631,6 @@ class MappingIds:
         for index in range(self.anno_index.shape[0]):
             yield self[index]
 
-    def reorder(self, order: np.ndarray) -> 'MappingIds':
-        """The same mappings in a new order, still without materialising a triple."""
-        return MappingIds(self.anno_index[order], self.res_contig[order],
-                          self.structure_ids, self.chains)
-
     def __repr__(self) -> str:
         # Only ever reached from the verbosity >= 6 log lines, which want the triples.
         return repr(list(self))
@@ -1634,8 +1640,8 @@ class Mappings(Slotted_obj):
     __slots__ = [
                     'qualities',                            'covs',                 'seq_ids',
                     'aa_ids',                               'max_seq_res',          'recommended_res',
-                    'interaction_recommendations',          'recommendation_order', 'resolutions',
-                    'res_aas',                              'amount_of_structures', 'structural_features',
+                    'interaction_recommendations',          'resolutions',          'res_aas',
+                    'amount_of_structures',                 'structural_features',
                     'structural_unweighted_feature_dicts',  'rin_based_features',   'rin_based_unweighted_feature_dicts',
                     'integrated_features',                  'mapping_ids',          'encoded_rows',
                     'simple_class_codes',                   'structure_ranks',
@@ -1647,8 +1653,8 @@ class Mappings(Slotted_obj):
     slot_mask = [
         False, False, False,
         False, True, True,
-        False, True, False,
-        False, True, True,
+        False, False, False,
+        True, True,
         False, True, False,
         True,  False, False,
         False, False,
@@ -1672,8 +1678,6 @@ class Mappings(Slotted_obj):
         self.aa_ids = []
         self.res_aas = []
         self.resolutions = []
-
-        self.recommendation_order: list[tuple[str, str, int | str]] = []
 
         self.structural_features = Structural_features(init_none=init_none)
         self.structural_unweighted_feature_dicts: dict[str, list] = self.structural_features.create_unweighted_feature_dicts()
@@ -1990,18 +1994,6 @@ class Mappings(Slotted_obj):
             buckets, best_value, best_index,
             interaction_best_qual, interaction_best_index)
 
-        # Buckets in order, each by descending quality, ties in mapping order -
-        # which is what sorted(..., reverse=True) gives, since it stays stable.
-        # The trailing index key reproduces that stability.
-        order = np.lexsort((np.arange(n_mappings), -qualities, buckets))
-        if isinstance(self.mapping_ids, MappingIds):
-            # Permuted columns, not a list of triples: calc_mm_features reads only
-            # the first few of these and the list cost about a gigabyte per heavy
-            # protein (see MappingIds).
-            self.recommendation_order = self.mapping_ids.reorder(order)
-        else:
-            self.recommendation_order = [self.mapping_ids[index] for index in order.tolist()]
-
         self.interaction_recommendations = {}
         for class_slot in range(_N_CLASS_CODES):
             index = interaction_best_index[class_slot]
@@ -2070,11 +2062,6 @@ class Mappings(Slotted_obj):
         self.recommended_res = None
         self.interaction_recommendations = {}
 
-        identical_aa_identical_class_recs = []
-        identical_class_recs = []
-        identical_aa_recs = []
-        other_recs = []
-
         for mapping_nr, seq_id in enumerate(self.seq_ids):
             mapping_id = self.mapping_ids[mapping_nr]
             seq_id = self.seq_ids[mapping_nr]
@@ -2118,7 +2105,6 @@ class Mappings(Slotted_obj):
 
             if matches_class:
                 if self.aa_ids[mapping_nr]:
-                    identical_aa_identical_class_recs.append((qual, mapping_id))
                     if qual > max_identical_aa_identical_class:
                         max_identical_aa_identical_class = qual
                         max_identical_aa_identical_class_res = mapping_id, seq_id, cov, resolution, res_aa
@@ -2127,7 +2113,6 @@ class Mappings(Slotted_obj):
                             max_identical_aa_identical_class = qual
                             max_identical_aa_identical_class_res = mapping_id, seq_id, cov, resolution, res_aa
                 else:
-                    identical_class_recs.append((qual, mapping_id))
                     if qual > max_identical_class:
                         max_identical_class = qual
                         max_identical_class_res = mapping_id, seq_id, cov, resolution, res_aa
@@ -2137,7 +2122,6 @@ class Mappings(Slotted_obj):
                             max_identical_class_res = mapping_id, seq_id, cov, resolution, res_aa
             else:
                 if self.aa_ids[mapping_nr]:
-                    identical_aa_recs.append((qual, mapping_id))
                     if qual > max_identical_aa:
                         max_identical_aa = qual
                         max_identical_aa_res = mapping_id, seq_id, cov, resolution, res_aa
@@ -2146,7 +2130,6 @@ class Mappings(Slotted_obj):
                             max_identical_aa = qual
                             max_identical_aa_res = mapping_id, seq_id, cov, resolution, res_aa
                 else:
-                    other_recs.append((qual, mapping_id))
                     if qual > max_should_not_happen:
                         max_should_not_happen = qual
                         max_should_not_happen_res = mapping_id, seq_id, cov, resolution, res_aa
@@ -2164,13 +2147,6 @@ class Mappings(Slotted_obj):
                         self.interaction_recommendations[residue_simple_class] = (qual, mapping_id, seq_id, cov)
                     elif qual > self.interaction_recommendations[residue_simple_class][0]:
                         self.interaction_recommendations[residue_simple_class] = (qual, mapping_id, seq_id, cov)
-
-        recommendation_order = [x[1] for x in sorted(identical_aa_identical_class_recs, key = lambda x:x[0], reverse = True)]
-        recommendation_order += [x[1] for x in sorted(identical_class_recs, key = lambda x:x[0], reverse = True)]
-        recommendation_order += [x[1] for x in sorted(identical_aa_recs, key = lambda x:x[0], reverse = True)]
-        recommendation_order += [x[1] for x in sorted(other_recs, key = lambda x:x[0], reverse = True)]
-        #print(f'Recommendation order in mappings class: {recommendation_order}')
-        self.recommendation_order = recommendation_order
 
         if max_identical_aa_identical_class > 0.:
             self.recommended_res = max_identical_aa_identical_class, max_identical_aa_identical_class_res

@@ -14,23 +14,25 @@ from numba.typed import Dict as NumbaDict
 
 import ray
 
-from structman.lib import pdbParser
+from structman.lib import rin
+from structman.lib import position_interactions
+from structman.lib import structural_analysis
+from structman.lib import structure_source
+from structman.lib.structural_analysis import Parsed_structure
 from structman.lib.rin import (
-    lookup, Interaction_profile, Inflow_values,
-    profile_degree_index, profile_matrix_from_profiles, total_interface_scores_from_matrix,
+    CONTACT_FAMILY, profile_degree_index, total_interface_scores_from_matrix,
     )
 from structman.lib.database.insertion_lib import remote_insertResidues, insertComplexes
 from structman.lib.database.retrieval import retrieve_structure_info_from_struct_ids
 from structman.base_utils.base_utils import (
     median, distance,
     is_alphafold_model,
-    is_model, complex_id_to_file_path,
     aggregate_times, print_times, add_to_times,
     reset_logger_for_remotes,
     Residue_Map, struct_id_to_bin_nr, pack, Slotted_obj
 )
 from structman.base_utils.config_class import Config
-from structman.base_utils.ray_utils import parallel_db_access, ray_init
+from structman.base_utils.ray_utils import parallel_db_access, ray_init, process_memory_breakdown
 from structman.base_utils.chain_consts import (
     is_usable_chain_id, chain_id_number, MAX_NUMBER_OF_CHAINS, CHAIN_ID_ORDER)
 from structman.lib.sdsc.consts.residues import CORRECT_COUNT, BIN_THREE_TO_ONE, THREE_TO_ONE, BLOSUM62, ONE_TO_THREE, RESIDUE_MAX_ACC, HYDROPATHY, METAL_ATOMS, ION_ATOMS
@@ -171,94 +173,17 @@ def calcDSSP(path, DSSP, angles=False):
 
 # --- the parsed structure ----------------------------------------------------
 #
-# parsePDB used to hand back ten dicts keyed by chain id. Everything downstream
-# then re-looked-up the same chain in each of them, and nothing keyed that way can
-# be reached from a kernel. They are columns indexed by the chain's position in
-# CHAIN_ID_ORDER now - the same 62 slot alphabet the rest of the pipeline already
-# uses - with chain_numbers listing the chains that are actually present, in the
-# order the parser met them, because several consumers depend on that order.
-#
-# The maps whose keys are residue numbers rather than chain ids (modres, ssbond,
-# link, the two cis maps, res_contig) stay dicts; only the chain level changes.
+# Chain-number indexed columns (structural_analysis.Parsed_structure). parsePDB, the PDB format
+# parser, fills the 62 slots of CHAIN_ID_ORDER; structural_analysis.parse_structure, the mmCIF one,
+# numbers the chains of its structure, whatever their names.
 
-_PS_CHAIN_TYPE_NAMES = ('Protein', 'RNA', 'DNA', 'Peptide', 'MISC')
-_PS_PROTEIN, _PS_RNA, _PS_DNA, _PS_PEPTIDE, _PS_MISC = range(5)
-_PS_CHAIN_TYPE_CODES = {name: code for code, name in enumerate(_PS_CHAIN_TYPE_NAMES)}
-
-
-class Parsed_structure(Slotted_obj):
-    """Everything parsePDB extracts, as chain-number-indexed columns."""
-
-    __slots__ = [
-        'chain_numbers', 'residue_names', 'residue_atoms', 'hetero_names',
-        'hetero_atoms', 'box', 'chain_type', 'b_factors', 'res_contig', 'modres',
-        'ssbond', 'link', 'cis_conformation', 'cis_follower', 'ligands', 'metals',
-        'ions']
-
-    def __init__(self):
-        slots = MAX_NUMBER_OF_CHAINS
-        self.chain_numbers = np.empty(0, dtype=np.int64)
-        self.residue_names = [None] * slots
-        self.residue_atoms = [None] * slots
-        self.hetero_names = [None] * slots
-        self.hetero_atoms = [None] * slots
-        self.box = np.full((slots, 6), np.nan, dtype=np.float32)
-        self.chain_type = np.full(slots, -1, dtype=np.int8)
-        self.b_factors = [None] * slots
-        self.res_contig = [None] * slots
-        self.modres = [None] * slots
-        self.ssbond = [None] * slots
-        self.link = [None] * slots
-        self.cis_conformation = [None] * slots
-        self.cis_follower = [None] * slots
-        self.ligands = set()
-        self.metals = set()
-        self.ions = set()
-
-    def chain_id(self, chain_number: int) -> str:
-        return CHAIN_ID_ORDER[chain_number]
-
-    def chain_id_number_of(self, chain_id: str) -> int:
-        return chain_id_number(chain_id)
-
-    def chain_ids(self) -> list[str]:
-        return [CHAIN_ID_ORDER[number] for number in self.chain_numbers.tolist()]
-
-    def is_protein(self, chain_number: int) -> bool:
-        return self.chain_type[chain_number] == _PS_PROTEIN
-
-    def type_name(self, chain_number: int) -> str | None:
-        code = self.chain_type[chain_number]
-        if code == -1:
-            return None
-        return _PS_CHAIN_TYPE_NAMES[code]
-
-    # --- the dict form, for the consumers that still want it -----------------
-    #
-    # rin.lookup reads RIN files and is keyed by chain id throughout; it is called
-    # once per structure and does file i/o, so it keeps its interface and gets the
-    # dicts rebuilt here rather than being dragged into the column form.
-
-    def chain_type_map(self) -> dict[str, str]:
-        # Every slot, not just chain_numbers: a chain that only ever appeared in a
-        # MODRES record has a type but no coordinates, and the dict this replaces
-        # held it.
-        return {CHAIN_ID_ORDER[number]: _PS_CHAIN_TYPE_NAMES[self.chain_type[number]]
-                for number in range(MAX_NUMBER_OF_CHAINS)
-                if self.chain_type[number] != -1}
-
-    def protein_chain_numbers(self) -> list[int]:
-        return [number for number in range(MAX_NUMBER_OF_CHAINS)
-                if self.chain_type[number] == _PS_PROTEIN]
-
-    def res_contig_map(self) -> dict:
-        return {CHAIN_ID_ORDER[number]: self.res_contig[number]
-                for number in self.chain_numbers.tolist()
-                if self.res_contig[number] is not None}
-
-    def chain_keyed(self, values: set) -> set:
-        """A {(chain number, residue)} set back as {(chain id, residue)}."""
-        return {(CHAIN_ID_ORDER[number], residue) for number, residue in values}
+_PS_CHAIN_TYPE_NAMES = structural_analysis.CHAIN_TYPE_NAMES
+_PS_PROTEIN = structural_analysis.CHAIN_PROTEIN
+_PS_RNA = structural_analysis.CHAIN_RNA
+_PS_DNA = structural_analysis.CHAIN_DNA
+_PS_PEPTIDE = structural_analysis.CHAIN_PEPTIDE
+_PS_MISC = structural_analysis.CHAIN_MISC
+_PS_CHAIN_TYPE_CODES = structural_analysis.CHAIN_TYPE_CODES
 
 
 def contig_map_to_list_dict(
@@ -923,14 +848,39 @@ def _fuzzy_box_check(box_1, box_2, distance_threshold):
 
 
 @njit(cache=True)
-def _calc_fuzzy_dm(chain_numbers, residue_atoms, box, chain_type, protein_code,
+def _fuzzy_boxes_near(box_1, box_2, margin):
+    """Whether the two chain boxes, expanded by margin, overlap on all three axes.
+
+    With margin = the fuzzy distance threshold, a pair that fails this has an all-NaN fuzzy
+    matrix: internal_build_fuzzy_dm_loop fills an entry only for residues whose first atoms are
+    within the threshold on every axis (distance_pre_check), and a box spans every atom of its
+    chain. An all-NaN row and no row read the same (_top20 skips NaN), so skipping such a pair
+    changes no feature. _fuzzy_box_check alone, with its or-semantics, let two chains through
+    when they overlapped on any one axis - in an assembly of hundreds of chains nearly every
+    pair, at a dense residue x residue matrix each: 189 GiB for 7Y7A-1.
+    """
+    for axis in range(3):
+        if max(box_1[2 * axis] - margin, box_2[2 * axis]) > min(box_1[2 * axis + 1] + margin, box_2[2 * axis + 1]):
+            return False
+    return True
+
+
+@njit(cache=True)
+def _calc_fuzzy_dm(chain_numbers, residue_atoms, box, chain_type, protein_code, analysed,
                    distance_threshold, box_threshold, fuzzy_dm):
-    """Every chain pair of a complex, into a (chain, chain) keyed store.
+    """The chain pairs of a complex that can be near each other, into a (chain, chain) keyed store.
 
     The pair walk is what used to sit in python around
     internal_build_fuzzy_dm_loop, reading three chain-keyed dicts per pair. The
     chains are columns now, so the whole thing runs here; the dict of dicts becomes
     one store keyed by the two chain numbers.
+
+    A pair is built when it passes both box tests: _fuzzy_box_check keeps deciding which pairs
+    take part, exactly as before, and _fuzzy_boxes_near drops those of them whose matrix could
+    only be NaN - so every matrix that matters is the one it always was. Only what
+    build_chain_columns reads is kept: the rows (target, other) of the analysed chains
+    (analysed[chain] == 1). A pair of two chains that are not analysed - symmetry copies, say -
+    is not built at all.
     """
     n_chains = chain_numbers.shape[0]
     for index_1 in range(n_chains):
@@ -943,9 +893,13 @@ def _calc_fuzzy_dm(chain_numbers, residue_atoms, box, chain_type, protein_code,
         # the first chain of the two that the outer loop reaches.
         for index_2 in range(index_1, n_chains):
             chain_2 = chain_numbers[index_2]
+            if analysed[chain] == 0 and analysed[chain_2] == 0:
+                continue
             if not (chain_type[chain] == protein_code or chain_type[chain_2] == protein_code):
                 continue
             if not _fuzzy_box_check(box[chain], box[chain_2], box_threshold):
+                continue
+            if not _fuzzy_boxes_near(box[chain], box[chain_2], distance_threshold):
                 continue
 
             atom_list_2 = residue_atoms[chain_2]
@@ -957,8 +911,9 @@ def _calc_fuzzy_dm(chain_numbers, residue_atoms, box, chain_type, protein_code,
                 atom_list_1, atom_list_2, chain_intern, distance_threshold,
                 atom_list_1, atom_list_2)
 
-            fuzzy_dm[(chain, chain_2)] = fuzzy_dm_1
-            if not chain_intern:
+            if analysed[chain] == 1:
+                fuzzy_dm[(chain, chain_2)] = fuzzy_dm_1
+            if not chain_intern and analysed[chain_2] == 1:
                 fuzzy_dm[(chain_2, chain)] = fuzzy_dm_2
 
 
@@ -966,22 +921,27 @@ def calcFuzzyDM(
         parsed: "Parsed_structure",
         config: Config,
         distance_threshold: float):
-    """Residue-level distance matrices for every touching pair of chains.
+    """Residue-level distance matrices of the analysed chains against every chain near them.
 
-    Returns a numba typed dict keyed by (chain number, chain number); use
-    fuzzy_row(store, a, b) to read one out.
+    Returns a numba typed dict keyed by (chain number, chain number), with the analysed chain
+    first; use fuzzy_row(store, a, b) to read one out. A pair whose boxes are further apart than
+    distance_threshold on any axis has no entry, which reads like the all-NaN matrix it would
+    have been (_fuzzy_boxes_near).
     """
     residue_atoms = NumbaList()
-    for number in range(MAX_NUMBER_OF_CHAINS):
+    for number in range(parsed.n_chains):
         atoms = parsed.residue_atoms[number]
         if atoms is None or len(atoms) == 0:
             residue_atoms.append(_EMPTY_ATOMS)
         else:
             residue_atoms.append(np.ascontiguousarray(atoms, dtype=np.float32))
 
+    analysed = np.zeros(parsed.n_chains, dtype=np.uint8)
+    analysed[parsed.analysed_chain_numbers()] = 1
+
     fuzzy_dm = NumbaDict.empty(_FUZZY_KEY, numba_types.float32[:, ::1])
     _calc_fuzzy_dm(parsed.chain_numbers, residue_atoms, parsed.box, parsed.chain_type,
-                   np.int8(_PS_PROTEIN), np.float32(distance_threshold),
+                   np.int8(_PS_PROTEIN), analysed, np.float32(distance_threshold),
                    np.float32(config.short_distance_threshold), fuzzy_dm)
     return fuzzy_dm
 
@@ -1074,7 +1034,7 @@ def calculate_interfaces(
     # proteins.complexes keyed the same way, so the chain ids stay. Only the type
     # test moves onto the parsed columns: the two conditions the dict served were
     # "has a type at all" and "is a Protein", which are one set membership each.
-    protein_chains = {CHAIN_ID_ORDER[number] for number in parsed.protein_chain_numbers()}
+    protein_chains = {parsed.chain_id(number) for number in parsed.protein_chain_numbers()}
 
     filtered_list = [(x[0], x[1], x[2], x[3], x[6]) for x in IAmap
                      if x[4] == 'combi' and x[5] == 'all'
@@ -1130,6 +1090,8 @@ def annotate(config: Config, chunk: list[str], locked = False):
 
     structural_analysis_list: list[tuple[str, dict[str, list[np.ndarray[float]]]]] = []
     interface_map: dict[str, dict[str, dict[str, interface_package.Interface]]] = {}
+    # {structure_id: {chain: position_interactions.ChainGraph}}
+    graph_map: dict[str, dict] = {}
 
     struct_bins = [[] for _ in range(20)]
     for structure_id in chunk:
@@ -1138,18 +1100,14 @@ def annotate(config: Config, chunk: list[str], locked = False):
 
     structure_ids: dict[str, dict[str, int]] = {}
 
-    cols = ['PDB', 'Structure_Id', 'Chain', 'Complex', 'Resolution', 'Homooligomer']
+    cols = ['PDB', 'Structure_Id', 'Chain', 'Complex', 'Resolution']
 
     compl_id_pdb_id_dict = {}
-    homomer_dict: dict[str, set[str]] = {}
     for db_nr, binned_structure_ids in enumerate(struct_bins):
         if len(binned_structure_ids) > 0:
             results = retrieve_structure_info_from_struct_ids(config, binned_structure_ids, db_nr, cols = cols)
             for row in results:
-                struct_id, struct_db_id, chain, compl_db_id, resolution, homomers = row
-
-                homomer_set = set(homomers)
-                homomer_dict[struct_id] = homomer_set
+                struct_id, struct_db_id, chain, compl_db_id, resolution = row
 
                 if resolution is None: #Emulate a resolution of 2.0A for AF structure and other models
                     resolution = 2.0
@@ -1176,26 +1134,22 @@ def annotate(config: Config, chunk: list[str], locked = False):
         tl = time.time()
         tl0 = time.time()
 
-        model_path = None
-        # set model path to pdb file path in custom db path 
-        if config.custom_db_path:
-            custom_path_list = os.listdir(config.custom_db_path)
-            for model in custom_path_list:
-                if model.startswith(structure_id):
-                    model_path = config.custom_db_path + "/%s" %model
-
-        elif config.model_db_active:
-            if is_model(structure_id):
-                if is_alphafold_model(structure_id):
-                    model_path = None
-                else:
-                    model_path = complex_id_to_file_path(structure_id, config)
         interfaces: dict[str, dict[str, interface_package.Interface]]
         structural_analysis_dict: dict[str, list[np.ndarray[float]]]
-        (structural_analysis_dict, ligand_profiles, metal_profiles, ion_profiles, chain_chain_profiles,
-         interfaces, times) = structuralAnalysis(structure_id, config, homomer_dict[structure_id], model_path = model_path)
+        try:
+            (structural_analysis_dict, interaction_graphs, metal_profiles, ion_profiles, chain_chain_profiles,
+             interfaces, times) = structuralAnalysis(structure_id, config)
+        except Exception:
+            # One structure that cannot be analysed (a broken file, a RIN that cannot be
+            # computed) costs its own annotations, not the whole run: it gets no residue data,
+            # which the aggregation treats like any structure without a residue store.
+            import traceback
+            config.errorlog.add_warning(
+                f'Structural analysis of {structure_id} failed, the structure is skipped:\n{traceback.format_exc()}')
+            continue
 
         interface_map[structure_id] = interfaces
+        graph_map[structure_id] = interaction_graphs
 
         loop_times.append(times)
         tl = add_to_times(loop_times, tl, 'structuralAnalysis')
@@ -1221,7 +1175,8 @@ def annotate(config: Config, chunk: list[str], locked = False):
 
     t0 = add_to_times(total_times, t0, label='chain analysis loop')
 
-    remote_insertResidues(structural_analysis_list, structure_ids, interface_map, config, locked=locked)
+    remote_insertResidues(structural_analysis_list, structure_ids, interface_map, config, locked=locked,
+                          interaction_graphs=graph_map)
 
     t0 = add_to_times(total_times, t0, label='insertResidues')
 
@@ -1240,27 +1195,21 @@ def _degree_column(profile_matrix: np.ndarray, degree_index: int) -> np.ndarray:
 
 
 def build_chain_profile_lookups(
-        profiles: dict[str, list[Interaction_profile]]
+        profiles: dict[str, tuple[np.ndarray, np.ndarray]]
         ) -> dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]]:
     # Everything the sphere loops in analysis_chain need from a neighbouring residue's
-    # interaction profile is a per-residue constant, but the loops used to re-derive it
-    # for every target residue whose sphere that residue falls into. A residue sits in
-    # tens of such spheres, and each lookup walked the four-level Interaction_profile
-    # dispatch. Deriving these once per complex turns the inner loops into array reads.
-    ppi_cnt_index = profile_degree_index('sc', 'cnt', 'Protein')
-    ppi_hbond_index = profile_degree_index('sc', 'hbond', 'Protein')
-    hom_cnt_index = profile_degree_index('sc', 'cnt', 'Homomer')
-    hom_hbond_index = profile_degree_index('sc', 'hbond', 'Homomer')
+    # interaction profile is a per-residue constant, derived once per complex so the inner
+    # loops are array reads. profiles: chain -> (encoded profile matrix, valid rows), see
+    # rin.profiles_from_document. A residue is in contact with another protein (or a homomer
+    # chain) when its side chain has a contact with one.
+    ppi_index = profile_degree_index('sc', CONTACT_FAMILY, 'Protein')
+    hom_index = profile_degree_index('sc', CONTACT_FAMILY, 'Homomer')
 
     lookups: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
 
-    for chain, chain_profiles in profiles.items():
-        profile_matrix, valid = profile_matrix_from_profiles(chain_profiles)
-
-        has_ppi = (_degree_column(profile_matrix, ppi_cnt_index)
-                   + _degree_column(profile_matrix, ppi_hbond_index)) > 0
-        has_hom = (_degree_column(profile_matrix, hom_cnt_index)
-                   + _degree_column(profile_matrix, hom_hbond_index)) > 0
+    for chain, (profile_matrix, valid) in profiles.items():
+        has_ppi = _degree_column(profile_matrix, ppi_index) > 0
+        has_hom = _degree_column(profile_matrix, hom_index) > 0
 
         interface_scores = total_interface_scores_from_matrix(profile_matrix, valid)
 
@@ -1391,12 +1340,67 @@ def _min_sub_dist(target_atoms, chain_atoms, fuzzy_row, has_fuzzy, target_res_id
                               target_atoms, chain_atoms, distance_threshold)
 
 
+# Slack on the sphere bound, far above the float32 error of the atom distances, so a pruned
+# hetero residue can never be one the exact distance would have kept.
+_SPHERE_MARGIN = 1e-3
+
+
+@njit(cache=True)
+def _bounding_sphere(atom_rows):
+    """(x, y, z, radius) around the atom rows (atom number, x, y, z) that have coordinates:
+    the centre is their mean, the radius the largest distance to it. All NaN without atoms."""
+    sphere = np.full(4, np.nan, dtype=np.float64)
+    n = 0
+    cx = 0.0
+    cy = 0.0
+    cz = 0.0
+    for index in range(atom_rows.shape[0]):
+        x = atom_rows[index, 1]
+        if np.isnan(x):
+            continue
+        cx += x
+        cy += atom_rows[index, 2]
+        cz += atom_rows[index, 3]
+        n += 1
+    if n == 0:
+        return sphere
+    cx /= n
+    cy /= n
+    cz /= n
+    radius = 0.0
+    for index in range(atom_rows.shape[0]):
+        x = atom_rows[index, 1]
+        if np.isnan(x):
+            continue
+        dx = x - cx
+        dy = atom_rows[index, 2] - cy
+        dz = atom_rows[index, 3] - cz
+        d = math.sqrt(dx * dx + dy * dy + dz * dz)
+        if d > radius:
+            radius = d
+    sphere[0] = cx
+    sphere[1] = cy
+    sphere[2] = cz
+    sphere[3] = radius
+    return sphere
+
+
+@njit(cache=True)
+def _spheres_apart(a, b, limit):
+    """Whether every atom in sphere a is further than limit from every atom in sphere b.
+    A sphere without atoms (NaN) never is, so its distances are still computed."""
+    dx = a[0] - b[0]
+    dy = a[1] - b[1]
+    dz = a[2] - b[2]
+    return math.sqrt(dx * dx + dy * dy + dz * dz) - a[3] - b[3] > limit + _SPHERE_MARGIN
+
+
 @njit(cache=True)
 def _chain_distance_loop(
         target_res_id, target_atoms, target_number,
         chain_order, branch, is_protein, has_dssp, has_profiles, has_fuzzy, type_code,
         atoms, fuzzy, kd, rsa, rsa_present, ppi, hom, interface_scores, profile_valid,
-        het_atoms, het_kind,
+        het_atoms, het_kind, het_spheres, het_chain_sphere,
         milieu_threshold, intra_milieu_threshold, ligand_sphere,
         result, result_int):
     """Every chain of the complex, for one target residue.
@@ -1431,6 +1435,10 @@ def _chain_distance_loop(
     min_chain = np.nan
     min_rna = np.nan
     min_dna = np.nan
+
+    # The target residue's bounding sphere, computed at the first chain with hetero residues.
+    residue_sphere = np.full(4, np.nan, dtype=np.float64)
+    residue_sphere_known = False
 
     for order_index in range(chain_order.shape[0]):
         chain = chain_order[order_index]
@@ -1584,10 +1592,23 @@ def _chain_distance_loop(
                         _sum_float64(intra_interactions_dw) / np.float64(intra_weights))
                     result[_R_INTRA_INTERACTIONS_WEIGHTS] = intra_weights
 
-        # --- hetero residues, for every chain whatever branch it took
-        chain_het_atoms = het_atoms[chain]
+        # --- hetero residues, for every chain whatever branch it took. Only the ones within
+        # ligand_sphere count, so those whose bounding sphere is provably further away are
+        # skipped without their atom distances: in a complex with thousands of ligands (a
+        # phycobilisome) measuring every residue against every ligand took hours.
         chain_het_kind = het_kind[chain]
+        if chain_het_kind.shape[0] == 0:
+            continue
+        if not residue_sphere_known:
+            residue_sphere = _bounding_sphere(target_atoms[target_res_id])
+            residue_sphere_known = True
+        if _spheres_apart(residue_sphere, het_chain_sphere[chain], ligand_sphere):
+            continue
+        chain_het_atoms = het_atoms[chain]
+        chain_het_spheres = het_spheres[chain]
         for het_index in range(chain_het_kind.shape[0]):
+            if _spheres_apart(residue_sphere, chain_het_spheres[het_index], ligand_sphere):
+                continue
             min_d, _atom, _atom2 = getMinDist_w_atom_names(
                 target_atoms[target_res_id], chain_het_atoms[het_index])
             if min_d > ligand_sphere or np.isnan(min_d):
@@ -1777,16 +1798,18 @@ def _build_residue_columns(
         profile_matrix = np.full((n_residues, _N_PROFILE_VALUES), np.nan, dtype=np.float64)
         profile_valid = np.zeros(n_residues, dtype=np.uint8)
 
-    centrality_matrix, centrality_valid = _object_matrix(
-        target_centralities if has_target_centralities else None,
-        _N_CENTRALITY_VALUES, n_residues)
+    # (matrix, valid rows) per chain, see rin.profiles_from_document.
+    if has_target_centralities:
+        centrality_matrix = np.ascontiguousarray(target_centralities[0], dtype=np.float64)
+        centrality_valid = np.ascontiguousarray(target_centralities[1]).astype(np.uint8)
+    else:
+        centrality_matrix = np.full((n_residues, _N_CENTRALITY_VALUES), np.nan, dtype=np.float64)
+        centrality_valid = np.zeros(n_residues, dtype=np.uint8)
 
-    # set_data_from_list followed by to_list is an identity round trip over the
-    # eight slots, so the stored list is the encoded row and no object is built.
-    inflow_matrix = np.full((n_residues, _N_INFLOW_VALUES), np.nan, dtype=np.float64)
     if has_target_inflow:
-        for index in range(n_residues):
-            inflow_matrix[index] = target_inflow[index]
+        inflow_matrix = np.ascontiguousarray(target_inflow[0], dtype=np.float64)
+    else:
+        inflow_matrix = np.full((n_residues, _N_INFLOW_VALUES), np.nan, dtype=np.float64)
 
     # nansum over the atoms of a residue, divided by how many were not NaN. The
     # stored b factors are float32 and the divisor was a python float, so both the
@@ -1849,7 +1872,7 @@ def _residue_loop(
         n_residues, target_atom_matrix, target_number,
         chain_order, branch, is_protein, has_dssp, has_profiles, has_fuzzy, type_code,
         atoms, fuzzy, kd, rsa, rsa_present, ppi, hom, interface_scores, profile_valid_col,
-        het_atoms, het_kind,
+        het_atoms, het_kind, het_spheres, het_chain_sphere,
         milieu_threshold, intra_milieu_threshold, ligand_sphere,
         aa_code, dssp_values, dssp_limit, profile_matrix, profile_valid,
         centrality_matrix, centrality_valid, inflow_matrix, inflow_present,
@@ -1873,6 +1896,7 @@ def _residue_loop(
             chain_order, branch, is_protein, has_dssp, has_profiles, has_fuzzy,
             type_code, atoms, fuzzy, kd, rsa, rsa_present, ppi, hom,
             interface_scores, profile_valid_col, het_atoms, het_kind,
+            het_spheres, het_chain_sphere,
             milieu_threshold, intra_milieu_threshold, ligand_sphere,
             chain_result, chain_result_int)
 
@@ -1979,10 +2003,8 @@ def _residue_loop(
 # The distance loop over a complex's chains used to walk a list of python tuples
 # holding, per chain, a dssp list, a list of Interaction_profile objects, and
 # chain-keyed dict lookups. None of that is addressable from a kernel, so every
-# per-chain input is flattened here into a column indexed by the chain's position
-# in CHAIN_ID_ORDER. Chain ids are single characters from that fixed 62 symbol
-# alphabet, so the columns are 62 slots wide whatever the structure holds, and an
-# absent chain is simply an empty row nothing indexes.
+# per-chain input is flattened here into a column indexed by the chain's number in
+# the parsed structure (Parsed_structure.chain_list), one slot per chain.
 
 _CHAIN_TYPE_PROTEIN = 0
 _CHAIN_TYPE_RNA = 1
@@ -1998,6 +2020,7 @@ _EMPTY_FUZZY = np.zeros((0, 0), dtype=np.float32)
 _EMPTY_F8 = np.zeros(0, dtype=np.float64)
 _EMPTY_U1 = np.zeros(0, dtype=np.uint8)
 _EMPTY_I1 = np.zeros(0, dtype=np.int8)
+_EMPTY_SPHERES = np.zeros((0, 4), dtype=np.float64)
 
 
 def _chain_type_code(chain_type):
@@ -2038,6 +2061,15 @@ def _rsa_column(chain_dssp):
     return rsa, present
 
 
+def _het_bounding_spheres(het_atoms: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """The bounding sphere of each hetero residue of a chain (n_het, 4), and the one around
+    all of them (4,)."""
+    spheres = np.empty((het_atoms.shape[0], 4), dtype=np.float64)
+    for index in range(het_atoms.shape[0]):
+        spheres[index] = _bounding_sphere(het_atoms[index])
+    return spheres, _bounding_sphere(het_atoms.reshape(-1, het_atoms.shape[-1]))
+
+
 def _het_kind_column(het_names: np.ndarray) -> np.ndarray:
     """Which distance bucket each hetero residue falls into.
 
@@ -2069,7 +2101,7 @@ def build_structure_columns(parsed, dssp_ordered, profiles, chain_profile_lookup
     chain per target, and re-deriving each chain's dssp and profile columns the
     same way. They are built once per structure here instead.
     """
-    n_slots = MAX_NUMBER_OF_CHAINS
+    n_slots = parsed.n_chains
 
     is_protein = np.zeros(n_slots, dtype=np.uint8)
     has_dssp = np.zeros(n_slots, dtype=np.uint8)
@@ -2087,6 +2119,10 @@ def build_structure_columns(parsed, dssp_ordered, profiles, chain_profile_lookup
     profile_valid = NumbaList()
     het_atoms = NumbaList()
     het_kind = NumbaList()
+    # Bounding spheres (x, y, z, radius) of each hetero residue and of all hetero residues of
+    # a chain, for the pruning in _chain_distance_loop.
+    het_spheres = NumbaList()
+    het_chain_sphere = np.full((n_slots, 4), np.nan, dtype=np.float64)
     for _ in range(n_slots):
         atoms.append(_EMPTY_ATOMS)
         kd.append(_EMPTY_F8)
@@ -2098,6 +2134,7 @@ def build_structure_columns(parsed, dssp_ordered, profiles, chain_profile_lookup
         profile_valid.append(_EMPTY_U1)
         het_atoms.append(_EMPTY_ATOMS)
         het_kind.append(_EMPTY_I1)
+        het_spheres.append(_EMPTY_SPHERES)
 
     for number in parsed.chain_numbers.tolist():
         chain_id = parsed.chain_id(number)
@@ -2124,15 +2161,25 @@ def build_structure_columns(parsed, dssp_ordered, profiles, chain_profile_lookup
             hom[number] = np.ascontiguousarray(chain_hom).astype(np.uint8)
             interface_scores[number] = np.ascontiguousarray(chain_scores, dtype=np.float64)
             profile_valid[number] = np.ascontiguousarray(chain_valid).astype(np.uint8)
+        elif is_protein[number] == 1 and n_residues[number] > 0:
+            # A protein chain the RIN has no profiles for (none of its residues is near a kept
+            # chain instance): its residues count as residues without interaction data rather
+            # than failing the analysis of every chain next to it.
+            has_profiles[number] = 1
+            ppi[number] = np.zeros(n_residues[number], dtype=np.uint8)
+            hom[number] = np.zeros(n_residues[number], dtype=np.uint8)
+            interface_scores[number] = np.zeros(n_residues[number], dtype=np.float64)
+            profile_valid[number] = np.zeros(n_residues[number], dtype=np.uint8)
 
         het_names = parsed.hetero_names[number]
         if het_names is not None and len(het_names) > 0:
             het_atoms[number] = np.ascontiguousarray(parsed.hetero_atoms[number], dtype=np.float32)
             het_kind[number] = _het_kind_column(het_names)
+            het_spheres[number], het_chain_sphere[number] = _het_bounding_spheres(het_atoms[number])
 
     static_flags = (is_protein, has_dssp, has_profiles, type_code, n_residues)
     static_columns = (atoms, kd, rsa, rsa_present, ppi, hom, interface_scores,
-                      profile_valid, het_atoms, het_kind)
+                      profile_valid, het_atoms, het_kind, het_spheres, het_chain_sphere)
     return static_flags, static_columns
 
 
@@ -2145,9 +2192,9 @@ def build_chain_columns(parsed, structure_columns, fuzzy_dist_matrix, target_num
     """
     (is_protein, has_dssp, has_profiles, type_code, n_residues) = structure_columns[0]
     (atoms, kd, rsa, rsa_present, ppi, hom, interface_scores, profile_valid,
-     het_atoms, het_kind) = structure_columns[1]
+     het_atoms, het_kind, het_spheres, het_chain_sphere) = structure_columns[1]
 
-    n_slots = MAX_NUMBER_OF_CHAINS
+    n_slots = parsed.n_chains
     branch = np.zeros(n_slots, dtype=np.int8)
     has_fuzzy = np.zeros(n_slots, dtype=np.uint8)
     fuzzy = NumbaList()
@@ -2167,16 +2214,16 @@ def build_chain_columns(parsed, structure_columns, fuzzy_dist_matrix, target_num
 
     flags = (branch, is_protein, has_dssp, has_profiles, has_fuzzy, type_code)
     columns = (atoms, fuzzy, kd, rsa, rsa_present, ppi, hom, interface_scores,
-               profile_valid, het_atoms, het_kind)
+               profile_valid, het_atoms, het_kind, het_spheres, het_chain_sphere)
     return np.asarray(parsed.chain_numbers, dtype=np.int64), flags, columns
 
 
 def analysis_chain(
         target_chain: str,
         config: Config,
-        profiles: dict[str, list[Interaction_profile]],
-        centralities,
-        inflow_map: dict[str, np.ndarray], 
+        profiles: dict[str, tuple[np.ndarray, np.ndarray]],
+        centralities: dict[str, tuple[np.ndarray, np.ndarray]],
+        inflow_map: dict[str, tuple[np.ndarray, np.ndarray]],
         analysis_dump,
         chain_profile_lookups: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
         structure_columns=None):
@@ -2184,7 +2231,7 @@ def analysis_chain(
 
     (pdb_id, parsed, fuzzy_dist_matrix, dssp, dssp_ordered, page_altered) = analysis_dump
     parsed: Parsed_structure
-    target_number = chain_id_number(target_chain)
+    target_number = parsed.chain_number(target_chain)
     errorlist = []
 
     if config.verbosity >= 5:
@@ -2246,13 +2293,14 @@ def analysis_chain(
     chain_loop_iterations = 0
 
     # Every per-chain input the distance loop needs, as columns indexed by the
-    # chain's position in CHAIN_ID_ORDER, so the loop can run as one kernel.
+    # chain's number in the parsed structure, so the loop can run as one kernel.
     chain_order, chain_flags, chain_columns = build_chain_columns(
         parsed, structure_columns, fuzzy_dist_matrix, target_number)
     (col_branch, col_is_protein, col_has_dssp, col_has_profiles, col_has_fuzzy,
      col_type_code) = chain_flags
     (col_atoms, col_fuzzy, col_kd, col_rsa, col_rsa_present, col_ppi, col_hom,
-     col_interface_scores, col_profile_valid, col_het_atoms, col_het_kind) = chain_columns
+     col_interface_scores, col_profile_valid, col_het_atoms, col_het_kind,
+     col_het_spheres, col_het_chain_sphere) = chain_columns
     # The kernel indexes this one directly rather than through the column list.
     target_atom_matrix = (col_atoms[target_number] if target_number != -1
                           else _EMPTY_ATOMS)
@@ -2296,6 +2344,7 @@ def analysis_chain(
         col_has_fuzzy, col_type_code,
         col_atoms, col_fuzzy, col_kd, col_rsa, col_rsa_present, col_ppi, col_hom,
         col_interface_scores, col_profile_valid, col_het_atoms, col_het_kind,
+        col_het_spheres, col_het_chain_sphere,
         np.float32(config.milieu_threshold), np.float32(config.intra_milieu_threshold),
         np.float32(config.ligand_interest_sphere),
         aa_code, dssp_values, np.int64(dssp_limit), profile_matrix, profile_valid,
@@ -2327,7 +2376,7 @@ def analysis_chain(
     if loop_status == _CHAIN_LOOP_OK:
         structural_analysis_list = list(encoded)
     else:
-        broken_chain = CHAIN_ID_ORDER[chain_result_int[_I_BROKEN_CHAIN]]
+        broken_chain = parsed.chain_id(chain_result_int[_I_BROKEN_CHAIN])
         if loop_status == _CHAIN_LOOP_NO_INTER_PROFILES:
             errorlist.append(f'(1) interacting_chain not in profiles: {pdb_id} {broken_chain} {list(profiles.keys())}')
         else:
@@ -2361,154 +2410,202 @@ def analysis_chain(
     return target_chain, structural_analysis_list, errorlist, total_loop_times
 
 
+# A structure above any of these is reported phase by phase at verbosity 1 (_StructureProbe), so
+# the last line an annotation worker writes before an OOM kill names the structure and phase.
+LARGE_STRUCTURE_RESIDUES = 20_000
+LARGE_STRUCTURE_RIN_ROWS = 1_000_000
+LARGE_STRUCTURE_MEMORY = 16 * 1024**3
+
+
+def _rss_bytes() -> int | None:
+    """This process's RSS from /proc/self/statm: 0.02 ms against the ~10 ms of the USS read."""
+    try:
+        with open('/proc/self/statm') as statm:
+            return int(statm.read().split()[1]) * os.sysconf('SC_PAGE_SIZE')
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+class _StructureProbe:
+    """Seconds and worker memory after each phase of structuralAnalysis, plus the structure's size.
+
+    A large structure - by its residues, its RIN rows or the worker's memory - is logged at
+    verbosity 1 phase by phase as the phases complete, starting with those already behind it.
+    At verbosity 2 every structure gets one summary line. Until a structure is logged, memory is
+    the cheap RSS (never below USS, so the threshold can only trip early); from then on it is the
+    USS of ray_utils.process_memory_breakdown.
+    """
+
+    def __init__(self, structure_id: str, config: Config):
+        self.structure_id = structure_id
+        self.config = config
+        self.t = time.time()
+        self.phases: list[tuple[str, float, str, int | None]] = []
+        self.facts: dict[str, int] = {}
+        self.loud = False
+
+    def note(self, **facts: int) -> None:
+        self.facts.update(facts)
+        if (self.facts.get('residues', 0) >= LARGE_STRUCTURE_RESIDUES
+                or self.facts.get('RIN rows', 0) >= LARGE_STRUCTURE_RIN_ROWS):
+            self._go_loud()
+
+    def mark(self, label: str) -> None:
+        now = time.time()
+        if self.loud:
+            breakdown = process_memory_breakdown()
+            self.phases.append((label, now - self.t, 'USS', None if breakdown is None else breakdown['uss']))
+            self._log(self.phases[-1])
+        else:
+            rss = _rss_bytes()
+            self.phases.append((label, now - self.t, 'RSS', rss))
+            if rss is not None and rss >= LARGE_STRUCTURE_MEMORY:
+                self._go_loud()
+        self.t = now
+
+    def done(self) -> None:
+        if self.loud or self.config.verbosity >= 2:
+            phases = ', '.join(f'{label} {seconds:.1f} s' for label, seconds, _, _ in self.phases)
+            self._write(f'done ({phases}) {self._facts()}')
+
+    def _go_loud(self) -> None:
+        if self.loud:
+            return
+        self.loud = True
+        for phase in self.phases:
+            self._log(phase)
+
+    def _log(self, phase: tuple[str, float, str, int | None]) -> None:
+        label, seconds, measure, value = phase
+        memory = '' if value is None else f', {measure} {value / 1024**3:.1f} GiB'
+        self._write(f'{label}: {seconds:.1f} s{memory} {self._facts()}')
+
+    def _facts(self) -> str:
+        return '(' + ', '.join(f'{name} {value:,}' for name, value in self.facts.items()) + ')'
+
+    def _write(self, text: str) -> None:
+        if self.config.verbosity >= 1:
+            self.config.logger.info(f'[annotate] {self.structure_id} {text}')
+
+
 def structuralAnalysis(
         structure_id: str,
         config: Config,
-        homomer_set: set[str],
-        model_path: str = None, keep_rin_files: bool =True,
         ):
+    """The per-residue structural features of the kept protein chains of a structure.
 
-    dssp: bool = True
-    dssp_path: str = config.dssp_path
-    rin_db_path: str = config.rin_db_path
+    The structure comes from its mmCIF (structure_source.mmcif_source), parsed with
+    structural_analysis.parse_structure; accessibility and secondary structure from DSSP run on
+    it; interaction profiles, centralities, flow values and interfaces from its RIN document
+    (rin.profiles_from_document).
+    """
     verbosity: int = config.verbosity
 
     times = []
     ta = time.time()
+    probe = _StructureProbe(structure_id, config)
 
-    if verbosity >= 4:  
-        config.logger.info(f'Start structuralAnalysis of {structure_id=} {model_path=} {config.pdb_path=} {config.afdb=}')
+    if verbosity >= 4:
+        config.logger.info(f'Start structuralAnalysis of {structure_id=} {config.pdb_path=}')
 
-    page, page_altered, path, _ = pdbParser.standardParsePDB(structure_id, config, return_10k_bool=True, get_is_local=True, model_path=model_path)
+    # An SQL model brings its RIN along: one select instead of two.
+    source = structure_source.mmcif_source(structure_id, config, with_rin = True)
+    if source is None:
+        config.errorlog.add_warning(f'No mmCIF found for {structure_id}, structural analysis skipped')
+        return {}, {}, {}, {}, {}, {}, times
 
     ta = add_to_times(times, ta, label = 'get structure file')
+    probe.mark('structure file')
 
-    if verbosity >= 8:
-        config.logger.info(f'\n{structure_id}\n\n{page}')
-
-    parsed: Parsed_structure = parsePDB(page)
+    parsed: Parsed_structure = structural_analysis.parse_structure(source, config)
 
     if config.verbosity >= 5:
         for chain_number in parsed.chain_numbers.tolist():
-            config.logger.info(f'{structure_id=} chain={parsed.chain_id(chain_number)} '
+            config.logger.info(f'{structure_id=} chain={parsed.chain_id(chain_number)} kept={parsed.kept[chain_number]} '
                                f'{len(parsed.residue_names[chain_number])=}')
 
     ta = add_to_times(times, ta, label = 'parse structure file')
+    probe.mark('parse')
+    probe.note(**{
+        'chains': len(parsed.chain_numbers),
+        'analysed chains': len(parsed.analysed_chain_numbers()),
+        'residues': sum(len(parsed.residue_ids[number] or ()) for number in parsed.chain_numbers.tolist()),
+    })
 
-    #distance_threshold = max([2. * config.short_distance_threshold, 2. * config.milieu_threshold])
     distance_threshold = 2. * config.short_distance_threshold
 
     fuzzy_dist_matrix = calcFuzzyDM(parsed, config, distance_threshold)
 
     ta = add_to_times(times, ta, label = 'calc fuzzy DM')
+    probe.mark('fuzzy distances')
 
-    if dssp:
-        # write temp pdb file only if we had to fix the 10k atom bug or the file is not stored locally
-        if page_altered or path is None:
-            tmp_path = f'{config.temp_folder}/tmp_{structure_id}.pdb'
-            f = open(tmp_path, 'w')
-            f.write(page)
-            f.close()
-        else:
-            tmp_path = path
-
-        # call DSSP  -structure of dssp_dict: {Chain:{Res_id:(racc,ssa)}}
-        dssp_dict, _ = calcDSSP(tmp_path, dssp_path, angles=True)
-
-        dssp_ordered: dict[str, list[tuple[float, float, float, str]]] = {}
-        for chain in dssp_dict:
-            chain_number = chain_id_number(chain)
-            if chain_number == -1 or parsed.res_contig[chain_number] is None:
-                continue
-            dssp_ordered[chain] = []
-            for key in parsed.res_contig[chain_number].get_ordered_keys():
-                dssp_ordered[chain].append(dssp_dict[chain].get_item(key))
-
-        # remove tmp_file
-        if page_altered:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-        if dssp_dict == {}:
-            dssp = False
+    # {chain: [(rsa, rel mc acc, rel sc acc, ss, phi, psi, tco, kappa, alpha) or None, ...]},
+    # rows in the chain's residue order.
+    dssp_ordered, dssp_errors = structural_analysis.run_dssp(parsed, config)
+    dssp: bool = len(dssp_ordered) > 0
+    if not dssp and verbosity >= 3:
+        config.logger.info(f'DSSP failed for {structure_id}: {dssp_errors[:3]}')
 
     ta = add_to_times(times, ta, label = 'calc DSSP')
+    probe.mark('dssp')
 
-    profiles: dict[str, Residue_Map[Interaction_profile]] = {}
-    centralities = {}
-    inflow_map = {}
-    ligand_profiles = {}
-    metal_profiles = {}
-    ion_profiles = {}
-    chain_chain_profiles = {}
-    IAmap = {}
-    lookup_times = []
-
-    # lookup reads the RIN files and is keyed by chain id from end to end. It runs
-    # once per structure and is i/o bound, so it keeps its dict interface and gets
-    # the maps rebuilt here rather than being pulled into the column form.
-    chain_type_map = parsed.chain_type_map()
-    res_contig_map = parsed.res_contig_map()
-    try:
-        lookup_out = lookup(structure_id, page, config, parsed.chain_keyed(parsed.ligands),
-                            parsed.chain_keyed(parsed.metals), parsed.chain_keyed(parsed.ions),
-                            res_contig_map,
-                            rin_db_path, chain_type_map, homomer_set,
-                            model_path=model_path, keep_tmp_files=keep_rin_files)
-    except KeyError as err:
-        raise KeyError(f'lookup failed for: {structure_id=} {parsed.chain_ids()=} {chain_type_map=} {err=}')
-
-    if not isinstance(lookup_out, str):
-        (profiles, centralities, inflow_map, ligand_profiles, metal_profiles, ion_profiles, chain_chain_profiles, IAmap, lookup_times) = lookup_out
-        if verbosity >= 5:
-            config.logger.info(f'Chains in profiles: {list(profiles.keys())}')
-
-    times.append(lookup_times)
-
-    ta = add_to_times(times, ta, label = 'RIN lookup')
-                      
-    if config.compute_ppi:
-        interfaces: dict[str, dict[str, interface_package.Interface]] = calculate_interfaces(IAmap, parsed)
+    # {chain: position_interactions.ChainGraph}, for Structure_N.Interaction_Graph_Data.
+    interaction_graphs: dict = {}
+    document = structure_source.rin_document(source, config)
+    if document is None:
+        config.errorlog.add_warning(f'No RIN for {structure_id}')
+        rin_features = rin.RinFeatures(profiles = {}, centralities = {}, flows = {}, interfaces = {})
     else:
-        interfaces: dict[str, dict[str, interface_package.Interface]] = {}
+        probe.mark('rin document')
+        probe.note(**{'RIN nodes': len(document['nodes']['kind']), 'RIN rows': len(document['edges']['a'])})
+        node_columns = rin._node_columns(document, parsed)
+        rin_features = rin.profiles_from_document(document, parsed, node_columns = node_columns)
+        probe.mark('rin profiles')
+        if getattr(config, 'position_interactions_enabled', False):
+            # The residue data must not depend on this: a graph that cannot be built costs only
+            # the graph.
+            try:
+                interaction_graphs = position_interactions.chain_graphs_from_document(
+                    document, parsed, source.kind, node_columns)
+            except Exception:
+                import traceback
+                config.errorlog.add_warning(
+                    f'Interaction graphs of {structure_id} failed:\n{traceback.format_exc()}')
+                interaction_graphs = {}
+            probe.mark('interaction graphs')
+            probe.note(**{'graph edges': sum(len(graph.edges) for graph in interaction_graphs.values())})
+        del document, node_columns
 
-    ta = add_to_times(times, ta, label = 'calc interfaces')
+    if verbosity >= 5:
+        config.logger.info(f'Chains in profiles: {list(rin_features.profiles.keys())}')
 
-    number_protein_chains = 0
-    for chain_number in parsed.chain_numbers.tolist():
-        if parsed.res_contig[chain_number] is None:
-            continue
-        if parsed.chain_type[chain_number] == -1:
-            config.errorlog.add_warning(f'{parsed.chain_id(chain_number)} not in chain_type_map for: {structure_id}')
-            continue
-        if not parsed.is_protein(chain_number):
-            continue
-        number_protein_chains += 1
+    ta = add_to_times(times, ta, label = 'RIN profiles')
 
-    analysis_dump = (structure_id, parsed, fuzzy_dist_matrix, dssp, dssp_ordered, page_altered)
-    
+    interfaces = rin_features.interfaces
+
+    analysis_dump = (structure_id, parsed, fuzzy_dist_matrix, dssp, dssp_ordered, False)
+
     structural_analysis_dict: dict[str, list[np.ndarray[float]]] = {}
     total_analysis_times = []
 
     # Depends only on profiles, so it is derived once per complex rather than once per
     # analysed chain.
-    chain_profile_lookups = build_chain_profile_lookups(profiles)
+    chain_profile_lookups = build_chain_profile_lookups(rin_features.profiles)
     # Same idea one level up: these columns describe the chains, not the chain
     # being analysed, so they are built once for the whole complex instead of
     # once per analysed chain.
     structure_columns = build_structure_columns(
-        parsed, dssp_ordered, profiles, chain_profile_lookups)
+        parsed, dssp_ordered, rin_features.profiles, chain_profile_lookups)
 
-    for chain_number in parsed.chain_numbers.tolist():
-        if parsed.res_contig[chain_number] is None or not parsed.is_protein(chain_number):
-            continue
+    for chain_number in parsed.analysed_chain_numbers():
         target_chain = parsed.chain_id(chain_number)
 
-        target_chain, chain_structural_analysis_list, chain_errorlist, chain_analysis_times = analysis_chain(target_chain, config, profiles, centralities, inflow_map, analysis_dump, chain_profile_lookups=chain_profile_lookups, structure_columns=structure_columns)
+        target_chain, chain_structural_analysis_list, chain_errorlist, chain_analysis_times = analysis_chain(
+            target_chain, config, rin_features.profiles, rin_features.centralities, rin_features.flows, analysis_dump,
+            chain_profile_lookups=chain_profile_lookups, structure_columns=structure_columns)
         aggregate_times(total_analysis_times, chain_analysis_times)
         if chain_structural_analysis_list is None:
-            config.errorlog.add_warning(f'Structural analysis failed for {structure_id=} {target_chain=} chain_type={parsed.type_name(chain_number)}')
+            config.errorlog.add_warning(f'Structural analysis failed for {structure_id=} {target_chain=} chain_type={parsed.type_name(chain_number)} {chain_errorlist=}')
             continue
         structural_analysis_dict[target_chain] = chain_structural_analysis_list
         if config.verbosity >= 5:
@@ -2517,8 +2614,13 @@ def structuralAnalysis(
     times.append(total_analysis_times)
 
     ta = add_to_times(times, ta, label = 'analyze chains')
+    probe.mark('chain analysis')
+    probe.done()
 
-    return structural_analysis_dict, ligand_profiles, metal_profiles, ion_profiles, chain_chain_profiles, interfaces, times
+    # The ligand, metal, ion and chain-chain profiles of the RINerator era are not part of the
+    # result any more; their places are kept so the callers' unpacking stays as it is. The first
+    # one now carries the interaction graphs.
+    return structural_analysis_dict, interaction_graphs, {}, {}, {}, interfaces, times
 
 def trim_down_backmaps(config: Config, proteins):
     removed_backmaps = 0
@@ -2675,6 +2777,8 @@ def paraAnnotate(config: Config, proteins, indel_analysis_follow_up=False):
     size_list: list[tuple[str, int]] = []
 
     structure_list = proteins.get_structure_list()
+    # Returned for the run's "N structures in total got analyzed".
+    n_structures = len(structure_list)
 
     complex_list: list[str] = proteins.get_complex_list()
 
@@ -2936,7 +3040,7 @@ def paraAnnotate(config: Config, proteins, indel_analysis_follow_up=False):
 
     gc.collect()
         
-    return 0
+    return n_structures
 
 
 # Return True, if the template is not good

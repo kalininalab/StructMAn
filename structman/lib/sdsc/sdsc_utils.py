@@ -396,15 +396,22 @@ def get_shortest_distances(chains: dict[str, str], lig_dists, chain_distances):
     return min_ld, min_md, min_id, min_cd, min_rd, min_dd
 
 
-def connection_sleep_cycle(verbosity, url):
+# connection_sleep_cycle gives up after this many failed checks, 30 s apart.
+MAX_CONNECTION_TRIES = 20
+
+
+def connection_sleep_cycle(verbosity, url, max_tries: int = MAX_CONNECTION_TRIES):
+    """Wait until the host of url can be reached; raises ConnectionError after max_tries checks."""
     connected, error = is_connected(url)
-    if connected:
-        return
+    tries = 1
     while not connected:
-        connected, error = is_connected(url)
+        if tries >= max_tries:
+            raise ConnectionError(f'{url} could not be reached in {tries} tries ({error}). Is this computer offline?')
         if verbosity >= 1:
             print(f'No connection: {error}\n Sleeping a bit and then try again')
         time.sleep(30)
+        connected, error = is_connected(url)
+        tries += 1
 
 def is_alphafold_model(structure_id: str) -> bool:
     structe_id_type_key = identify_structure_id_type_key(structure_id)

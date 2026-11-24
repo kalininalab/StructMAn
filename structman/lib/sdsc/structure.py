@@ -1,4 +1,4 @@
-from structman.lib import globalAlignment, pdbParser
+from structman.lib import globalAlignment, mmcifParser, pdbParser
 from structman.lib.sdsc.sdsc_utils import process_alignment_data, doomsday_protocol
 from structman.lib.sdsc.residue import Residue
 from structman.base_utils.base_utils import unpack, Residue_Map, Slotted_obj
@@ -28,9 +28,8 @@ class Structure(Slotted_obj):
         if oligo is None:
             self.oligo: set[str] = set()
         elif isinstance(oligo, str):
-            self.oligo = set()
-            for ol in oligo:
-                self.oligo.add(ol)
+            # Structure_N.Homooligomer, see mmcifParser.join_chains.
+            self.oligo = set(mmcifParser.split_chains(oligo))
         else:
             self.oligo = oligo.copy()
 

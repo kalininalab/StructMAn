@@ -293,9 +293,9 @@ def mass_model(session_id, config, outfolder, include_snvs=False, template_selec
                         slot_mask_bu = compl_obj.deactivate_slot_mask()
                         packed_compl_obj = pack(compl_obj)
                         compl_obj.reactivate_slot_mask(slot_mask_bu)
-                        modelling_result_ids.append(modelling.model_remote_wrapper.remote(conf_dump, packed_compl_obj, pack(structures), alignment_tuple, seq_id, cov, pdb_id, tchain, prot_id, label_add = label_add, skip_analysis=True, force_modelling = config.force_modelling, mutation_positions = [sav_positions, insertion_positions, deletion_flanks], target_path = model_database))
+                        modelling_result_ids.append(modelling.model_remote_wrapper.remote(conf_dump, packed_compl_obj, pack(structures), alignment_tuple, seq_id, cov, pdb_id, tchain, prot_id, label_add = label_add, skip_analysis=True, mutation_positions = [sav_positions, insertion_positions, deletion_flanks], target_path = model_database))
                     else:
-                        models.append(modelling.model(config, compl_obj, structures, alignment_tuple, seq_id, cov, pdb_id, tchain, prot_id, label_add = label_add, skip_analysis=True, force_modelling = config.force_modelling, mutation_positions = [sav_positions, insertion_positions, deletion_flanks], target_path = model_database))
+                        models.append(modelling.model(config, compl_obj, structures, alignment_tuple, seq_id, cov, pdb_id, tchain, prot_id, label_add = label_add, skip_analysis=True, mutation_positions = [sav_positions, insertion_positions, deletion_flanks], target_path = model_database))
         if para:
             models = ray.get(modelling_result_ids)
 

@@ -1,6 +1,8 @@
 ﻿import math
 import os
+import shutil
 import sys
+import tempfile
 import time
 import traceback
 import numpy as np
@@ -536,6 +538,11 @@ def identify_structure_id_type(structure_id):
 
 
 def identify_structure_id_type_key(structure_id: str) -> int | None:
+    # PDB biological assemblies of the mmCIF pipeline: '1A04-2', 'PDB_00001ABC-1'.
+    from structman.lib import mmcifParser
+    if mmcifParser.is_assembly_id(structure_id):
+        return 0
+
     le = len(structure_id)
     if le == 7:
         if structure_id[-3:] == '_AU':
@@ -720,11 +727,10 @@ def set_modeller_key(modeller_key):
     newlines = []
     for line in lines:
         words = line.split()
-        if words[0] != 'license':
+        if len(words) == 0 or words[0] != 'license':
             newlines.append(line)
         else:
-            license_line = f"license = r'{modeller_key}'"
-            newlines.append(license_line)
+            newlines.append(f"license = r'{modeller_key}'\n")
     
     f = open(modeller_config_path, 'w')
     f.write(''.join(newlines))
@@ -871,6 +877,27 @@ def unpack(packed_object):
         return None
     some_object = msgpack.unpackb(dec_obj, object_hook = custom_decoder, strict_map_key = False, use_list = False)
     return some_object
+
+
+def unpack_array_item(packed_object, index: int):
+    """unpack(packed_object)[index] for a packed list or tuple, without decoding the items before
+    index: msgpack skips them in C. Reading the sequence of a Parse_Data blob this way leaves its
+    seq_res_map undecoded."""
+    if packed_object is None:
+        return None
+    if packed_object[:4] == _ZSTD_MAGIC:
+        packed_object = decompress(packed_object)
+        if packed_object is None:
+            return None
+    unpacker = msgpack.Unpacker(object_hook = custom_decoder, strict_map_key = False, use_list = False,
+                                max_buffer_size = max(len(packed_object), 1))
+    unpacker.feed(packed_object)
+    length = unpacker.read_array_header()
+    if index >= length:
+        raise IndexError(f'unpack_array_item: index {index} of an array of {length}')
+    for _ in range(index):
+        unpacker.skip()
+    return unpacker.unpack()
 
 def reset_logger_for_remotes(config):
     if config.verbosity < 8:
@@ -1096,18 +1123,43 @@ def disect_filename(fn: str) -> tuple[str, int, int, int]:
 
     return af_id, ft, compr, version_nr
 
-def create_mmseqs_index(infile, outfolder, mmseqs2_tmp):
-    p = subprocess.Popen(['mmseqs', 'createdb', infile, f'{infile}_search_db'], cwd=outfolder)
-    p.wait()
+def _run_checked(cmd: list[str], cwd: str) -> None:
+    returncode = subprocess.run(cmd, cwd=cwd).returncode
+    if returncode != 0:
+        raise RuntimeError(f'{" ".join(map(str, cmd))} (in {cwd}) failed with exit code {returncode}')
 
-    p = subprocess.Popen(['rm', '-R', mmseqs2_tmp], cwd=outfolder)
-    p.wait()
 
-    if not os.path.isdir(mmseqs2_tmp):
-        os.mkdir(mmseqs2_tmp)
+def create_mmseqs_index(infile, outfolder, mmseqs2_tmp, dbtype=None, mmseqs_bin='mmseqs', sensitivity=7.5, index=True) -> str:
+    """mmseqs createdb and createindex: <infile>_search_db in outfolder, from the FASTA infile.
 
-    p = subprocess.Popen(['chmod', '777', '-R', mmseqs2_tmp], cwd=outfolder)
-    p.wait()
+    infile is relative to outfolder or absolute. Returns the path of the database. Without index,
+    only createdb runs: searches work on the database as well, computing the k-mer index each time.
 
-    p = subprocess.Popen(['mmseqs', 'createindex', f'{infile}_search_db', mmseqs2_tmp, '-s', '7.5'], cwd=outfolder)
-    p.wait()
+    createindex works in a folder of its own inside mmseqs2_tmp. It used to remove mmseqs2_tmp as a
+    whole first - that is the configured mmseqs_tmp_folder, which running searches use at the same
+    time. A failing mmseqs call raises instead of leaving a database that is silently missing or
+    has no index.
+    """
+    if not mmseqs2_tmp:
+        raise ValueError('create_mmseqs_index needs a tmp folder (mmseqs_tmp_folder in the config)')
+    tmp_root = mmseqs2_tmp if os.path.isabs(mmseqs2_tmp) else os.path.join(outfolder, mmseqs2_tmp)
+    if not os.path.isdir(tmp_root):
+        os.makedirs(tmp_root)
+        # Shared between users, like the chmod -R 777 that used to follow its recreation.
+        os.chmod(tmp_root, 0o777)
+
+    db_name = f'{infile}_search_db'
+    createdb_cmd = [mmseqs_bin, 'createdb', infile, db_name]
+    if dbtype is not None:
+        createdb_cmd += ['--dbtype', str(dbtype)]
+    _run_checked(createdb_cmd, outfolder)
+    if not index:
+        return os.path.join(outfolder, db_name)
+
+    tmp_folder = tempfile.mkdtemp(prefix='createindex_', dir=tmp_root)
+    try:
+        _run_checked([mmseqs_bin, 'createindex', db_name, tmp_folder, '-s', str(sensitivity)], outfolder)
+    finally:
+        shutil.rmtree(tmp_folder, ignore_errors=True)
+
+    return os.path.join(outfolder, db_name)

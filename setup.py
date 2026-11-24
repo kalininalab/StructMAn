@@ -38,10 +38,9 @@ setup(
     classifiers=[
         "Development Status :: 4 - Beta",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.6",
-        "Programming Language :: Python :: 3.7",
-        "Programming Language :: Python :: 3.8",
-        "Programming Language :: Python :: 3.9",
+        "Programming Language :: Python :: 3.10",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
         "Intended Audience :: Science/Research",
         "Natural Language :: English",
         "Topic :: Scientific/Engineering :: Bio-Informatics",
@@ -50,6 +49,8 @@ setup(
     include_package_data=True,
     install_requires=[
         "biopython>=1.79",
+        # The FileLocks of the database writes and of the data release install.
+        "filelock>=3.12",
         "python-igraph==0.10.8",
         "matplotlib>=3.7.1",
         # Upper bound is load-bearing: numba 0.66 moved NPDatetime/NPTimedelta
@@ -58,10 +59,11 @@ setup(
         # to >=0.66 makes `import numba.cuda` -- and therefore rmm, cupy's RMM
         # allocator and all StructGuy GPU training -- fail at import time.
         "numba>=0.60,<0.66",
-        "numpy>=1.22.3",
+        # >= 1.25 for biotite >= 1.4 and hydride (RIN engine).
+        "numpy>=1.25",
         "psutil>=5.8.0",
         "pymysql>=1.0.2",
-        "ray>=2.59.0",
+        "ray>=2.60.0",
         "msgpack>=1.0.3",
         # base_utils imports both of these -- they are different projects, not
         # two names for the same one: zstd provides the module-level
@@ -79,12 +81,15 @@ setup(
         "requests>=2.32.3",
         "more-itertools>=9.1.0",
         "powerlaw>=1.5",
-        "biotite>=1.0.1",
+        # RIN engine (structman/lib/rin_engine): biotite >= 1.4 for aromatic rings, stacking and
+        # the CCD; 1.7 moved its structure core to Rust and is much faster. hydride places the
+        # hydrogens, voronotalt (Voronota-LT) computes the contact areas.
+        "biotite>=1.4",
+        "hydride>=1.2.3",
+        "voronotalt>=1.1",
         "markdown>=2.6.9",
         "pdfkit==1.0.0",
-        "pybind11>=2.13.6",
         "wget==3.2",
-        "pydantic>=2.12.3"
     ],
 
     extras_require={
@@ -96,16 +101,7 @@ setup(
         "fast-mysql": ["mysqlclient>=2.1.0"],
     },
 
-    package_data = {
-        "": [
-            'structman/lib/rinerator/reduce',
-            'structman/lib/rinerator/probe',
-            'structman/lib/rinerator/reduce_wwPDB_het_dict.txt',
-            'structman/resources/pdbba.fasta.gz',
-            'build_smssp/build.sh'
-            ]
-    },
-    python_requires=">=3.8, <4",
+    python_requires=">=3.10, <4",
     keywords="bioinformatics",
     entry_points={
         "console_scripts": ["structman = structman.structman_main:structman_cli"],

@@ -8,6 +8,12 @@ from structman.base_utils.ray_utils import ray_init, check_store_budget, object_
 from structman.lib.sdsc.protein import Proteins
 from structman.lib.database.database_core_functions import binningSelect, select
 
+# PACKAGE_RETURNS return values with pr_is_none (dispatch_selects sets them per call), so the blob
+# arrays become objects owned by the caller: a ray.put inside the task made the max_calls=1 worker
+# their owner, and they were lost when it exited (OwnerDiedError).
+PACKAGE_RETURNS = 8
+
+
 @ray.remote(max_calls=1)
 def remote_select_package_from_db(*args, **kwargs):
     # Thin wrapper so the body can also be called directly, without ray, by the
@@ -25,12 +31,7 @@ def select_package_from_db_shard(
     pr_is_none: bool = False,
     ) -> (
             tuple[list, int, int] |
-            tuple[
-                dict,
-                np.ndarray[int],
-                tuple[ray.ObjectRef, ray.ObjectRef, ray.ObjectRef, ray.ObjectRef, ray.ObjectRef],
-                int
-                ]
+            tuple[dict, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]
     ):
     # One task handles exactly one bounded package of structure ids. It used to
     # loop over sub-packages of the whole Structure_{db_nr} bin while
@@ -104,11 +105,7 @@ def select_package_from_db_shard(
 
     t2 = time.time()
 
-    res_buffer = ray.put(res_buffer)
-    res_offsets = ray.put(res_offsets)
-    iface_buffer = ray.put(iface_buffer)
-    iface_offsets = ray.put(iface_offsets)
-    resolutions = ray.put(np.array(resolutions, dtype=np.float32))
+    resolutions = np.array(resolutions, dtype=np.float32)
 
     t3 = time.time()
 
@@ -123,8 +120,8 @@ def select_package_from_db_shard(
         'interface_bytes': interface_bytes,
     }
 
-    return (package_stats, packed_structures,
-            (res_buffer, res_offsets, iface_buffer, iface_offsets, resolutions),
+    # Separate return values (PACKAGE_RETURNS): the five blob arrays stay in the object store.
+    return (package_stats, packed_structures, res_buffer, res_offsets, iface_buffer, iface_offsets, resolutions,
             store_index)
 
 
@@ -347,15 +344,27 @@ def dispatch_selects(
         conf_dump: ray.ObjectRef,
         columns: list[str],
         skip_interfaces: bool,
-        pr_is_none: bool) -> None:
-    """Start select tasks until max_parallel of them are running. Mutates both lists."""
+        pr_is_none: bool,
+        returns_of: dict) -> None:
+    """Start select tasks until max_parallel of them are running. Mutates both lists.
+
+    in_flight holds one ObjectRef per task to wait on; with pr_is_none that is the first of its
+    PACKAGE_RETURNS return values, and returns_of maps it to all of them.
+    """
     while len(pending_jobs) > 0 and len(in_flight) < max_parallel:
         store_index, db_nr, id_package = pending_jobs.pop()
-        in_flight.append(
-            remote_select_package_from_db.remote(
+        if pr_is_none:
+            refs = remote_select_package_from_db.options(num_returns = PACKAGE_RETURNS).remote(
                 id_package, conf_dump, columns, db_nr, store_index, skip_interfaces, pr_is_none = pr_is_none
             )
-        )
+            returns_of[refs[0]] = refs
+            in_flight.append(refs[0])
+        else:
+            in_flight.append(
+                remote_select_package_from_db.remote(
+                    id_package, conf_dump, columns, db_nr, store_index, skip_interfaces, pr_is_none = pr_is_none
+                )
+            )
 
 
 def getStoredResidues(
@@ -469,10 +478,11 @@ def getStoredResidues(
             (store_index, db_nr, id_package) for store_index, (db_nr, id_package) in reversed(list(enumerate(jobs)))
         ]
         remote_selects_process_ids = []
+        returns_of: dict = {}
 
         tloop = time.time()
         times = []
-        dispatch_selects(pending_jobs, remote_selects_process_ids, max_parallel_selects, conf_dump, columns, skip_interfaces, (proteins is None))
+        dispatch_selects(pending_jobs, remote_selects_process_ids, max_parallel_selects, conf_dump, columns, skip_interfaces, (proteins is None), returns_of)
         tloop = add_to_times(times, tloop, label = "remote call")
         total_loop_times = aggregate_times(total_loop_times, times)
 
@@ -491,7 +501,15 @@ def getStoredResidues(
                 tloop = add_to_times(loop_times, tloop, label = "wait")
 
                 if len(ready) > 0:
-                    result_chunks = ray.get(ready)
+                    if proteins is None:
+                        # The stats, the packed rows and the store index; the blob arrays stay refs.
+                        result_chunks = []
+                        for ref in ready:
+                            refs = returns_of.pop(ref)
+                            package_stats, packed_structures, pkg_number = ray.get([refs[0], refs[1], refs[7]])
+                            result_chunks.append((package_stats, packed_structures, tuple(refs[2:7]), pkg_number))
+                    else:
+                        result_chunks = ray.get(ready)
                     total_inner_loop_times = []
                     for results_chunk in result_chunks:
                         inner_loop_times = []
@@ -541,7 +559,7 @@ def getStoredResidues(
                 # Only top up once results have been taken off the previous batch,
                 # so the number of tasks holding retrieved residue data at the same
                 # time never exceeds max_parallel_selects.
-                dispatch_selects(pending_jobs, remote_selects_process_ids, max_parallel_selects, conf_dump, columns, skip_interfaces, (proteins is None))
+                dispatch_selects(pending_jobs, remote_selects_process_ids, max_parallel_selects, conf_dump, columns, skip_interfaces, (proteins is None), returns_of)
 
                 if len(remote_selects_process_ids) == 0 and len(returned_pkgs) == len(jobs):
                     break
@@ -612,6 +630,33 @@ def get_alignment_data(config: Config, prot_db_ids: list[int]):
 
             prot_structure_alignment_map[prot_db_id][structure_id] = (unpack(packed_alignment), coverage, seq_id)
     return prot_structure_alignment_map
+
+def select_structure_columns(config: Config, internal_structure_db_ids, columns: list[str]) -> dict[int, tuple]:
+    """{fused structure db id: the row of the given Structure_N columns}, one binningSelect per
+    shard. The fused id (Structure_Id * 100 + db_nr) names the shard, so no pdb id is needed."""
+    binned_struct_db_ids: list[list[int]] = [[] for _ in range(20)]
+    for internal_structure_db_id in internal_structure_db_ids:
+        if internal_structure_db_id is None:
+            continue
+        binned_struct_db_ids[internal_structure_db_id % 100].append(internal_structure_db_id // 100)
+
+    rows: dict[int, tuple] = {}
+    for db_nr, struct_db_ids in enumerate(binned_struct_db_ids):
+        if len(struct_db_ids) == 0:
+            continue
+        for row in binningSelect(struct_db_ids, ['Structure_Id'] + list(columns), f'Structure_{db_nr}', config):
+            rows[100 * row[0] + db_nr] = tuple(row[1:])
+    return rows
+
+
+def get_interaction_graph_blobs(config: Config, internal_structure_db_ids) -> dict[int, bytes | None]:
+    """{fused structure db id: packed Interaction_Graph_Data or None} (position_interactions)."""
+    return {
+        internal_structure_db_id: row[0]
+        for internal_structure_db_id, row in select_structure_columns(
+            config, internal_structure_db_ids, ['Interaction_Graph_Data']).items()
+    }
+
 
 def get_structure_alignment_context(
         config: Config,

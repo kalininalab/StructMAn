@@ -287,7 +287,9 @@ def create_custom_db_fasta(config):
             continue
 
         for pdb, chain in great_seq_map[seq]:
-            id_list.append('%s-%s' % (pdb, chain))
+            # <structure id>:<chain>, the target id format of every search DB
+            # (mmcifParser.make_chain_id), which is what MMseqs2.parseHits splits on.
+            id_list.append('%s:%s' % (pdb, chain))
             #seed_id_map_lines.append('%s\t%s' % (seed_id,','.join(id_list)))
 
         block_seqs = []
@@ -351,7 +353,9 @@ def main(config):
             continue
 
         for pdb, chain in great_seq_map[seq]:
-            id_list.append('%s-%s' % (pdb, chain))
+            # <structure id>:<chain>, the target id format of every search DB
+            # (mmcifParser.make_chain_id), which is what MMseqs2.parseHits splits on.
+            id_list.append('%s:%s' % (pdb, chain))
 
         block_seqs = []
         while len(seq) > 0:

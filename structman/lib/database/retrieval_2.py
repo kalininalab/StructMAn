@@ -1,10 +1,11 @@
 ﻿import numpy as np
 import ray
 import time
+from structman.lib import mmcifParser
 from structman.lib.database.database_core_functions import binningSelect, select
-from structman.base_utils.base_utils import unpack, add_to_times, aggregate_times, reset_logger_for_remotes
+from structman.base_utils.base_utils import unpack, unpack_array_item, add_to_times, aggregate_times, reset_logger_for_remotes
 from structman.base_utils.config_class import Config
-from structman.base_utils.ray_utils import ray_init, parallel_db_access
+from structman.base_utils.ray_utils import ray_init, parallel_db_access, deref
 
 # Starting capacity of a shard's backmap buffer, in int32 entries (4 MiB). Big enough
 # that a normal shard doubles a handful of times, small enough not to matter when a
@@ -152,24 +153,21 @@ def getBackmaps(
     # session stored - live in the shard of that partner's own protein id, which is
     # only visited when it happens to agree modulo 20 with a session protein. That is
     # why an interaction with an already stored protein was invisible: its backmap
-    # was in an Alignment_N table nobody asked. When interfaces are being computed
-    # every shard is asked about every structure instead. Structure is indexed on all
+    # was in an Alignment_N table nobody asked. So every shard is asked about every
+    # structure instead. Structure is indexed on all
     # 20 tables, so that is an index lookup per shard rather than a scan, and a
     # protein lives in exactly one shard so no row can come back twice.
-    if config.compute_ppi:
-        all_structure_db_ids: set[int] = set()
-        for id_bin in structure_db_ids:
-            all_structure_db_ids.update(id_bin.keys())
-        # Put once rather than serialising the whole id list into all 20 task specs.
-        if len(all_structure_db_ids) == 0:
-            shared_ids = None
-        elif parallel:
-            shared_ids = ray.put(list(all_structure_db_ids))
-        else:
-            shared_ids = list(all_structure_db_ids)
-        shard_slices = [shared_ids] * 20
+    all_structure_db_ids: set[int] = set()
+    for id_bin in structure_db_ids:
+        all_structure_db_ids.update(id_bin.keys())
+    # Put once rather than serialising the whole id list into all 20 task specs.
+    if len(all_structure_db_ids) == 0:
+        shared_ids = None
+    elif parallel:
+        shared_ids = ray.put(list(all_structure_db_ids))
     else:
-        shard_slices = [(list(id_bin.keys()) or None) for id_bin in structure_db_ids]
+        shared_ids = list(all_structure_db_ids)
+    shard_slices = [shared_ids] * 20
 
     ta = add_to_times(times, ta, 'put structure_db_ids')
 
@@ -262,7 +260,10 @@ def retrieve_stored_ligands(config):
         stored_ligands[ligand_name] = row[0]
     return stored_ligands
 
-@ray.remote(max_calls=1)
+# Six return values, so the arrays become objects of their own, owned by the caller. A ray.put
+# inside the task made the task's worker their owner, and max_calls=1 ends that worker: a caller
+# that read them a few seconds later than usual (a slow shard on SQLite) got an OwnerDiedError.
+@ray.remote(max_calls=1, num_returns=6)
 def prepare_struct_base_info_store_subprocess(*args, **kwargs):
     # Thin wrapper so the body can also be called directly, without ray, by the
     # serial branch of its dispatcher (see ray_utils.parallel_db_access).
@@ -308,7 +309,9 @@ def prepare_struct_base_info_shard(
         resolution: float = row[4]
 
         internal_struct_db_id: int = 100 * struct_db_id + db_nr
-        fused_id: str = f'{struct_id}{chain}'
+        # '1A04-2:B': chain names can be longer than one character, so the two parts are
+        # joined with the separator that neither of them can contain.
+        fused_id: str = mmcifParser.make_chain_id(struct_id, chain)
 
         trailing_count = len(parse_data) - len(parse_data.rstrip(b'\x00'))
         db_id_vector[row_nr] = (internal_struct_db_id, db_nr, row_nr, trailing_count)
@@ -321,20 +324,14 @@ def prepare_struct_base_info_shard(
 
     to = add_to_times(outer_times, to, 'inner loop')
 
-    # Handed back as ObjectRefs when running under ray, so these arrays stay in the
-    # object store instead of travelling back through the driver. Running serially
-    # there is nowhere to put them, so the arrays themselves are returned and the
-    # consumer unwraps either form with ray_utils.deref.
-    if parallel_db_access(config):
-        id_vector_store = ray.put(np.array(id_vector, dtype='S'))
-        bytes_matrix_store = ray.put(np.array(bytes_matrix, dtype='S'))
-        resolution_store = ray.put(resolution_vec)
-    else:
-        id_vector_store = np.array(id_vector, dtype='S')
-        bytes_matrix_store = np.array(bytes_matrix, dtype='S')
-        resolution_store = resolution_vec
+    # Under ray, each of these is a return value of its own (num_returns of the subprocess), so
+    # the caller fetches only the small ones and the arrays stay in the object store. Running
+    # serially, the arrays themselves; the consumer unwraps either form with ray_utils.deref.
+    id_vector_store = np.array(id_vector, dtype='S')
+    bytes_matrix_store = np.array(bytes_matrix, dtype='S')
+    resolution_store = resolution_vec
 
-    to = add_to_times(outer_times, to, 'ray.puts')
+    to = add_to_times(outer_times, to, 'arrays')
 
     return db_id_vector, id_vector_store, bytes_matrix_store, resolution_store, db_nr, outer_times
 
@@ -383,7 +380,10 @@ def prepare_struct_base_info_store(
     t0 = add_to_times(times, t0, 'prepare subprocesses')
 
     if process_ids is not None:
-        subproc_results = ray.get(process_ids)
+        # The db id vectors, shard numbers and times; the three arrays stay ObjectRefs.
+        small = ray.get([ref for refs in process_ids for ref in (refs[0], refs[4], refs[5])])
+        subproc_results = [(small[3 * i], refs[1], refs[2], refs[3], small[3 * i + 1], small[3 * i + 2])
+                           for i, refs in enumerate(process_ids)]
 
     base_info_stores: list[tuple[ray.ObjectRef, ray.ObjectRef, ray.ObjectRef]] = [None for _ in range(20)]
     concat_db_id_vectors = []
@@ -405,6 +405,111 @@ def prepare_struct_base_info_store(
     t0 = add_to_times(times, t0, 'subprocesses')
 
     return concat_db_id_vectors, base_info_stores, times
+
+
+# Structures per task of struct_sequences.
+STRUCT_SEQUENCE_CHUNK = 20000
+
+
+@ray.remote(max_calls=1)
+def struct_sequences_subprocess(*args, **kwargs):
+    return struct_sequences_chunk(*args, **kwargs)
+
+
+def struct_sequences_chunk(config, structure_db_ids: list[int], db_nr: int) -> list[tuple[int, str]]:
+    """(internal structure db id, template_seq) from Structure_<db_nr>.Parse_Data, for these
+    Structure_Ids. Only the sequence is decoded (unpack_array_item), not the seq_res_map."""
+    results = binningSelect(structure_db_ids, ['Structure_Id', 'Parse_Data'], f'Structure_{db_nr}', config)
+    return [(100 * row[0] + db_nr, unpack_array_item(row[1], 1)) for row in results if row[1] is not None]
+
+
+def struct_sequences(internal_struct_db_ids, config) -> tuple[dict[int, str], int]:
+    """internal structure db id (100 * Structure_Id + db_nr) -> template_seq, and the number of
+    chunks it took. The chunks run as ray tasks, at most model_select_slots of them at once: each
+    holds an unlocked connection of its own."""
+    from structman.lib.database.afdb_retrieval import model_select_slots
+
+    ids_of_shard: dict[int, list[int]] = {}
+    for internal_struct_db_id in internal_struct_db_ids:
+        internal_struct_db_id = int(internal_struct_db_id)
+        if internal_struct_db_id < 100:
+            # No database id, as in prepare_struct_base_info_store.
+            continue
+        ids_of_shard.setdefault(internal_struct_db_id % 100, []).append(internal_struct_db_id // 100)
+    chunks = []
+    for db_nr, ids in sorted(ids_of_shard.items()):
+        ids.sort()
+        for start in range(0, len(ids), STRUCT_SEQUENCE_CHUNK):
+            chunks.append((db_nr, ids[start:start + STRUCT_SEQUENCE_CHUNK]))
+
+    sequences: dict[int, str] = {}
+    if not parallel_db_access(config):
+        for db_nr, ids in chunks:
+            sequences.update(struct_sequences_chunk(config, ids, db_nr))
+        return sequences, len(chunks)
+
+    ray_init(config, stop_existing = False)
+    conf_store = ray.put(config)
+    max_in_flight = model_select_slots(config)
+    pending = []
+    queue = list(reversed(chunks))
+    while queue or pending:
+        while queue and len(pending) < max_in_flight:
+            db_nr, ids = queue.pop()
+            pending.append(struct_sequences_subprocess.remote(conf_store, ids, db_nr))
+        done, pending = ray.wait(pending, num_returns = 1)
+        for pairs in ray.get(done):
+            sequences.update(pairs)
+    return sequences, len(chunks)
+
+
+class StructBaseInfo:
+    """Reads the rows of prepare_struct_base_info_store back, by internal structure db id."""
+
+    def __init__(self, db_id_vectors: np.ndarray, base_info_stores: list):
+        self.rows: dict[int, tuple[int, int, int]] = {
+            int(row[0]): (int(row[1]), int(row[2]), int(row[3])) for row in db_id_vectors}
+        self.id_lists: list = []
+        self.bytes_matrices: list = []
+        self.resolutions: list = []
+        for base_info_store in base_info_stores:
+            try:
+                id_list, bytes_matrix, resolutions = base_info_store
+            except TypeError:
+                # No structure of this shard is needed.
+                self.id_lists.append([])
+                self.bytes_matrices.append([])
+                self.resolutions.append([])
+                continue
+            # deref, not ray.get: ObjectRefs when the store was built under ray, the plain
+            # arrays when it was built serially.
+            self.id_lists.append(deref(id_list))
+            self.bytes_matrices.append(deref(bytes_matrix))
+            self.resolutions.append(deref(resolutions))
+
+    def __contains__(self, structure_db_id: int) -> bool:
+        return structure_db_id in self.rows
+
+    def resolution(self, structure_db_id: int) -> float:
+        db_nr, store_index, _ = self.rows[structure_db_id]
+        return self.resolutions[db_nr][store_index]
+
+    def chain_id(self, structure_db_id: int) -> tuple[str, str]:
+        """(structure id, chain)."""
+        db_nr, store_index, _ = self.rows[structure_db_id]
+        return mmcifParser.split_chain_id(self.id_lists[db_nr][store_index].decode())
+
+    def parse_data(self, structure_db_id: int) -> tuple[list, str]:
+        """(seq_res_map, template_seq) of Structure_N.Parse_Data."""
+        db_nr, store_index, trailing_count = self.rows[structure_db_id]
+        # The 'S' array strips trailing NUL bytes, which the store counted for this row.
+        packed_parse_data: bytes = self.bytes_matrices[db_nr][store_index].rstrip(b'\x00')
+        if trailing_count > 0:
+            packed_parse_data = packed_parse_data + (b'\x00' * trailing_count)
+        try:
+            return unpack(packed_parse_data)
+        except BaseException as err:
+            raise NameError(f'{err=}\n{structure_db_id=} {self.id_lists[db_nr][store_index]=} {packed_parse_data=}')
 
 
 def get_struct_base_infos(

@@ -16,13 +16,16 @@ from numba.typed import List as NumbaList
 
 from ray.util.queue import Queue
 
-from structman.scripts.createMMDB import mm_lookup, mmdb_entry_path_readonly
 from structman.base_utils.base_utils import (
-    pack, pack_frame, unpack, aggregate_times, print_times, 
+    pack, unpack, aggregate_times, print_times, 
     add_to_times, reset_logger_for_remotes, is_alphafold_model,
     deep_get_size_of, sizeof_fmt, sequence_from_store
     )
 from structman.lib.lib_utils import fetch_msa
+from structman.lib import mmcifParser
+from structman.lib import position_interactions
+from structman.lib import redundancy
+from structman.lib import structure_source
 from structman.base_utils.config_class import Config
 from structman.base_utils.ray_utils import (parallel_db_access, ray_init, memory_load_percent,
                                            process_memory_breakdown, read_object_store_stats)
@@ -30,10 +33,12 @@ from structman.lib.sdsc import mappings as mappings_package
 from structman.lib.sdsc import interface as interface_package
 from structman.lib.sdsc import residue as residue_package
 from structman.lib.sdsc import protein as protein_package
+from structman.lib.sdsc import complex as complex_package
 from structman.lib.rin import locate_code, simple_class_code_kernel as _simple_class_code, CLASS_SCORE_INDICES
 from structman.lib.sdsc.sdsc_utils import get_shortest_distances
-from structman.lib.database.insertion_lib import remote_insert_interfaces, remote_insert_classifications
-from structman.lib.database.retrieval import getStoredResidues, get_alignment_data
+from structman.lib.database.insertion_lib import (remote_insert_interfaces, remote_insert_classifications,
+                                                 remote_insert_redundancy_clusters)
+from structman.lib.database.retrieval import getStoredResidues, get_alignment_data, get_interaction_graph_blobs
 from structman.lib.database.retrieval_2 import getBackmaps
 
 def qualityScore(resolution: float, coverage: float, seq_id: float, resolution_wf=0.25, coverage_wf=0.5, seq_id_wf=1.0, pLDDT:float | None = None) -> float:
@@ -76,6 +81,99 @@ def _gather_alignment_columns(alignments_for_protein: dict, annotation_list: lis
         covs.append(cov)
         seq_ids.append(seq_id)
     return sub_infos, covs, seq_ids
+
+
+def _interaction_base_candidates(annotation_list: list[int], anno_sub_infos: list, anno_cov: list,
+                                 anno_seq_id: list, anno_structure_rank: np.ndarray,
+                                 structs_from_db: np.ndarray, blob_stores: list) -> list:
+    """[(fused structure db id, sub_infos)] of the annotations a protein's base interaction
+    graph may come from, best first (position_interactions.order_base_candidates): only those
+    with residue data, since a structure that was never analysed has no graph either."""
+    eligible = []
+    resolutions = []
+    n_rows = structs_from_db.shape[0]
+    for anno_index, struct_db_id in enumerate(annotation_list):
+        if struct_db_id >= n_rows:
+            continue
+        global_row = structs_from_db[struct_db_id]
+        store_index = int(global_row[0])
+        if store_index == -1:
+            continue
+        eligible.append(anno_index)
+        resolutions.append(float(blob_stores[store_index][4][int(global_row[6])]))
+    if not eligible:
+        return []
+    eligible = np.array(eligible, dtype=np.int64)
+    coverage = np.array([np.nan if anno_cov[i] is None else anno_cov[i] for i in eligible.tolist()], dtype=np.float64)
+    seq_id = np.array([np.nan if anno_seq_id[i] is None else anno_seq_id[i] for i in eligible.tolist()], dtype=np.float64)
+    fused_ids = np.array([annotation_list[i] for i in eligible.tolist()], dtype=np.int64)
+    order = position_interactions.order_base_candidates(
+        coverage, seq_id, np.array(resolutions, dtype=np.float64), anno_structure_rank[eligible], fused_ids)
+    return [(annotation_list[eligible[i]], anno_sub_infos[eligible[i]])
+            for i in order[:position_interactions.MAX_BASE_CANDIDATES].tolist()]
+
+
+def _redundancy_columns(config: Config, annotation_list: list[int], structure_groups: np.ndarray | None,
+                        compl_db_id_map: np.ndarray, compl_struct_db_id_matrix: np.ndarray,
+                        structure_db_list: np.ndarray, anno_sub_infos: list, anno_cov: list,
+                        anno_seq_id: list, anno_structure_id: list[str], anno_structure_rank: np.ndarray,
+                        structs_from_db: np.ndarray, blob_stores: list, cache: 'DecodedStructureCache'):
+    """The protein's redundancy clusters (redundancy.protein_clusters), protein-wide by anno index.
+
+    Returns (head, next_member, covers, n_split, symmetry): head is -1 throughout without groups;
+    symmetry is the redundancy.SymmetryStats of the homomer sets.
+    covers says whether an annotation can stand for its cluster at a position it is aligned to:
+    it has a sequence identity and residue data - what the mapping kernel checks before it.
+    Members are ordered: those that can cover first, experimental structures before models
+    (whose resolution is the 2.0 default), then qualityScore without pLDDT, structure rank, id.
+    """
+    n = len(annotation_list)
+    head = np.full(n, -1, dtype=np.int64)
+    next_member = np.full(n, -1, dtype=np.int64)
+    covers = np.zeros(n, dtype=np.uint8)
+    if structure_groups is None or n == 0:
+        return head, next_member, covers, 0, redundancy.SymmetryStats()
+
+    n_rows = structs_from_db.shape[0]
+    sort_keys = []
+    for anno_index, struct_db_id in enumerate(annotation_list):
+        global_row = structs_from_db[struct_db_id] if struct_db_id < n_rows else _ABSENT_STRUCTURE_ROW
+        store_index = int(global_row[0])
+        resolution = 2.0
+        if store_index != -1:
+            res_offsets = blob_stores[store_index][1]
+            blob_index = int(global_row[1])
+            if int(res_offsets[blob_index + 1]) > int(res_offsets[blob_index]) and anno_seq_id[anno_index] is not None:
+                covers[anno_index] = 1
+            resolution = float(blob_stores[store_index][4][int(global_row[6])])
+        try:
+            quality = qualityScore(resolution, anno_cov[anno_index], anno_seq_id[anno_index])
+        except TypeError:
+            quality = 0.01
+        if quality != quality:
+            quality = 0.0
+        is_model = structure_source.kind_of(anno_structure_id[anno_index]) != structure_source.KIND_PDB_ASSEMBLY
+        sort_keys.append((1 - int(covers[anno_index]), is_model, -quality, int(anno_structure_rank[anno_index]), struct_db_id))
+
+    def interfaces_of(struct_db_id: int):
+        if struct_db_id >= n_rows:
+            return None
+        global_row = structs_from_db[struct_db_id]
+        store_index = int(global_row[0])
+        if store_index == -1:
+            return None
+        interfaces = cache.get(('i', struct_db_id))
+        if interfaces is None:
+            _res_buffer, _res_offsets, iface_buffer, iface_offsets, _resolutions = blob_stores[store_index]
+            interfaces = decode_interface_blob(_blob(iface_buffer, iface_offsets, int(global_row[1])))
+            cache.put(('i', struct_db_id), interfaces,
+                      sum(keys.nbytes + scores.nbytes for _, keys, scores in interfaces))
+        return interfaces
+
+    head, next_member, n_split, symmetry = redundancy.protein_clusters(
+        annotation_list, structure_groups, compl_db_id_map, compl_struct_db_id_matrix, structure_db_list,
+        anno_sub_infos, sort_keys, interfaces_of, config.homomer_symmetry_min_jaccard)
+    return head, next_member, covers, n_split, symmetry
 
 
 def _flatten_alignments(sub_infos: list) -> tuple[np.ndarray, np.ndarray]:
@@ -149,7 +247,8 @@ def _collect_mappings_for_position(
         out_anno, out_res_contig, out_row, out_store,
         out_qual, out_seq_id, out_cov, out_aa_id, out_resolution, out_res_aa,
         out_simple_class, out_quality_measure_seen,
-        out_no_seq_id, out_bad_contig, counts):
+        out_no_seq_id, out_bad_contig, counts,
+        anno_head, anno_next, anno_covers, full_bounds, batch_lo):
     """One position's worth of the per-mapping aggregation loop.
 
     Everything the old python loop did per mapping happens here: the alignment
@@ -161,6 +260,11 @@ def _collect_mappings_for_position(
     python version multiplies a float32 pLDDT by a python float, which NEP 50
     evaluates in float32, and falls back to (0.01, 3.0) when the coverage is None
     and the multiplication would have raised TypeError.
+
+    Redundancy clusters (lib/redundancy.py): anno_head, anno_next, anno_covers and full_bounds
+    are protein-wide, indexed by batch_lo + the batch-local anno index. A member whose cluster
+    has a better member covering the position (aligned there, with a sequence identity and
+    residue data) is skipped and counted in counts[5]. anno_head all -1 switches this off.
 
     Returns (n_mappings, count_continues, n_no_seq_id, n_bad_contig).
     """
@@ -203,6 +307,22 @@ def _collect_mappings_for_position(
         if store_index == -1:
             count_continues += 1
             counts[4] += 1
+            continue
+
+        # The members of a cluster come best first; the first one that covers pos stands for
+        # the cluster here.
+        protein_anno_index = batch_lo + anno_index
+        member = anno_head[protein_anno_index]
+        covered_by_better = False
+        while member >= 0 and member != protein_anno_index:
+            if (anno_covers[member] == 1 and pos < full_bounds[member, 1]
+                    and sub_infos_concat[full_bounds[member, 0] + pos] != -1):
+                covered_by_better = True
+                break
+            member = anno_next[member]
+        if covered_by_better:
+            count_continues += 1
+            counts[5] += 1
             continue
 
         res_left = res_left_column[anno_index]
@@ -356,9 +476,9 @@ def _gather_structure_columns(
     structure_ids = []
     chains = []
     for struct_db_id in annotation_list:
-        fused_id = structure_db_list[struct_db_id]
-        structure_ids.append(fused_id[:-1].decode())
-        chains.append(fused_id[-1:].decode())
+        structure_id, chain = mmcifParser.split_chain_id(structure_db_list[struct_db_id].decode())
+        structure_ids.append(structure_id)
+        chains.append(chain)
 
     return store_indices, res_lefts, res_rights, resolutions, structure_ids, chains
 
@@ -880,7 +1000,9 @@ def build_residue_batch(
     total from the compressed sizes once the first structures have been decoded, grow if
     short, shrink at the end - but over a batch rather than the whole annotation list.
     That is the point of batching: a heavy whole-PDB protein's full matrix reaches 8.6 GiB,
-    a 1000-structure batch of it about 150 MB.
+    a 1000-structure batch of it about 150 MB - both measured on the 780-byte rows of the
+    PDB format pipeline. Rows are 2924 bytes since the 672-value RIN profile
+    (ENCODED_ROW_LEN float32), so about 3.75 times that now.
 
     Returns (rows, residue_stores, resolutions_stores). Only columns 0, 1, 2 and 6 of a
     row are meaningful; the interface columns belong to the per-protein store.
@@ -960,9 +1082,9 @@ def _gather_identity_columns(annotation_list: list[int], structure_db_list: np.n
     structure_ids = []
     chains = []
     for struct_db_id in annotation_list:
-        fused_id = structure_db_list[struct_db_id]
-        structure_ids.append(fused_id[:-1].decode())
-        chains.append(fused_id[-1:].decode())
+        structure_id, chain = mmcifParser.split_chain_id(structure_db_list[struct_db_id].decode())
+        structure_ids.append(structure_id)
+        chains.append(chain)
     return structure_ids, chains
 
 
@@ -1079,8 +1201,7 @@ def set_task_phase(name: str) -> None:
 
 
 # The decode cache lives inside para_classify, so the wrapper that writes the done line
-# cannot reach it. Its final counters are parked here instead, the same way
-# mm_lookup_cache_stats reports the complex lookup cache.
+# cannot reach it. Its final counters are parked here instead.
 _decode_cache_stats: dict[str, int] = {'used': 0, 'budget': 0, 'hits': 0, 'misses': 0}
 
 
@@ -1635,7 +1756,8 @@ def para_classify_remote_wrapper(
     sequence_storage: tuple[np.ndarray, np.ndarray] = ray.get(stores[6])
     compl_struct_db_id_matrix: np.ndarray[int] = ray.get(stores[7])
     compl_db_id_map: np.ndarray[int] = ray.get(stores[8])
-    known_empty_complexes: np.ndarray = ray.get(stores[9])
+    # Redundancy groups by fused structure id (redundancy.compute_structure_groups), or None.
+    structure_groups: np.ndarray | None = ray.get(stores[9]) if len(stores) > 9 and stores[9] is not None else None
 
     reset_logger_for_remotes(config)
 
@@ -1659,8 +1781,8 @@ def para_classify_remote_wrapper(
                           backmap_store,
                           compl_struct_db_id_matrix,
                           compl_db_id_map,
-                          known_empty_complexes,
-                          para=True))
+                          para=True,
+                          structure_groups=structure_groups))
 
     elapsed = time.time() - t_start
     peak_tracker.stop()
@@ -1708,8 +1830,8 @@ def para_classify(
         backmap_store: tuple[np.ndarray[int], np.ndarray[int], np.ndarray[int]],
         compl_struct_db_id_matrix,
         compl_db_id_map,
-        known_empty_complexes: np.ndarray | None = None,
-        para: bool= False):
+        para: bool= False,
+        structure_groups: np.ndarray | None = None):
     ta = time.time()
     times = []
 
@@ -1740,7 +1862,7 @@ def para_classify(
 
     decode_cache = DecodedStructureCache(
         int(getattr(config, 'aggregation_decode_cache_mb', 256) * 1024**2))
-    need_interfaces = config.compute_ppi and not config.fast_pdb_annotation
+    need_interfaces = not config.fast_pdb_annotation
 
     ta = add_to_times(times, ta, f'complete structure and interface maps {len(structs_from_db)=}')
 
@@ -1752,6 +1874,24 @@ def para_classify(
 
     total_sub_times = []
     position_values = [[] for _ in range(20)]
+    # (Protein_Id, packed redundancy clusters) per protein, see redundancy.pack_clusters.
+    redundancy_values = []
+
+    # Ranked interacting positions (position_interactions): per shard the Interacting_Positions
+    # blob of every row of position_values, in the same order. The graphs are fetched for
+    # batches of proteins, so the lists are filled in by the flushes, not per protein.
+    interactions_enabled = getattr(config, 'position_interactions_enabled', False)
+    if interactions_enabled:
+        interacting_values = [[] for _ in range(20)]
+        pending_interactions = position_interactions.PendingInteractions(
+            lambda struct_db_ids: get_interaction_graph_blobs(config, struct_db_ids),
+            DecodedStructureCache(int(getattr(config, 'position_interaction_cache_mb', 64) * 1024**2)),
+            config.position_interaction_max,
+            batch_structures = int(getattr(config, 'position_interaction_select_structures', 500)),
+            warn = config.errorlog.add_warning)
+    else:
+        interacting_values = None
+        pending_interactions = None
 
     if config.verbosity >= 5:
         for name, size in sorted(((name, deep_get_size_of(value)) for name, value in locals().items()), key=lambda x: -x[1])[:10]:
@@ -1824,6 +1964,22 @@ def para_classify(
         anno_structure_id, anno_chain = _gather_identity_columns(annotation_list, structure_db_list)
         anno_structure_rank = _structure_rank_column(anno_structure_id)
 
+        # Redundancy clusters: stored for the .nr.tsv whenever there are groups; the kernel skips
+        # the members a better one covers only with reduce_position_redundancy.
+        set_task_phase('redundancy clusters')
+        anno_head, anno_next, anno_covers, _n_split, symmetry = _redundancy_columns(
+            config, annotation_list, structure_groups, compl_db_id_map, compl_struct_db_id_matrix,
+            structure_db_list, anno_sub_infos, anno_cov, anno_seq_id, anno_structure_id,
+            anno_structure_rank, structs_from_db, blob_stores, decode_cache)
+        if structure_groups is not None and len(annotation_list) > 0:
+            redundancy_values.append((prot_db_id, redundancy.pack_clusters(annotation_list, anno_head)))
+            if config.verbosity >= 3:
+                config.logger.info(
+                    f'In para_classify: {protein_id=} redundancy clusters: {len(np.unique(anno_head))} '
+                    f'of {len(annotation_list)} annotations, {symmetry.summary()}')
+        if not config.reduce_position_redundancy:
+            anno_head = np.full(len(annotation_list), -1, dtype=np.int64)
+
         n_annotations_total = len(annotation_list)
         # The annotations are decoded in batches, so a task holds one batch's residue
         # matrix rather than the protein's whole one - 8.6 GiB at the top end, which is
@@ -1862,20 +2018,19 @@ def para_classify(
         total_nr_of_structs += len(annotation_list)
 
         position_value_dict = {}
-        
-        recommended_complexes: list[list[tuple[str, str, int | str]]] = [None]
 
         #prot_db_id: int = protein_obj.database_id
         
         if config.provide_msas:
             compl_fetched = set()
             for struct_db_id in annotation_list:
-                fused_id = structure_db_list[struct_db_id] 
-                structure_id = fused_id[:-1].decode()
+                structure_id, _ = mmcifParser.split_chain_id(structure_db_list[struct_db_id].decode())
                 if structure_id in compl_fetched:
                     continue
                 compl_fetched.add(structure_id)
-                if is_alphafold_model(structure_id):
+                # AlphaFold DB MSAs exist for the monomer models only; the afdb_* dimers
+                # and the complex models have none.
+                if is_alphafold_model(structure_id) and structure_id.startswith('AF-'):
                     try:
                         # The map's entries are (alignment, coverage, seq_id); index 1
                         # is the coverage, and fetch_msa wants the sequence identity.
@@ -1910,12 +2065,13 @@ def para_classify(
         # One Mappings per position, filled batch by batch and finalised afterwards. The
         # loops are nested the other way round from before - batches outside, positions
         # inside - so that a batch's residue matrix is dropped before the next is decoded.
-        # The fixed cost is 13 KB a position (a bare Mappings plus its accumulator,
-        # measured), so 22 MB for a 1800-residue protein. What grows with the mappings is
-        # the thin per-mapping columns the recommendation needs, at 73 bytes each against
-        # the 780 of an encoded row: a mapping exists per (position, residue) pair and a
-        # matrix row per residue, so both scale with the same product and the retained
-        # columns are a fixed ~9% of the matrix they replace.
+        # The fixed cost was 13 KB a position (a bare Mappings plus its accumulator,
+        # measured with the 132-value profile); the 672-value profile adds about 9 KB to
+        # the accumulator, so roughly 40 MB for a 1800-residue protein. What grows with the
+        # mappings is the thin per-mapping columns the recommendation needs, at 73 bytes
+        # each against the 2924 of an encoded row: a mapping exists per (position, residue)
+        # pair and a matrix row per residue, so both scale with the same product and the
+        # retained columns are a fixed ~2.5% of the matrix they replace.
         mappings_per_pos: list[mappings_package.Mappings | None] = [
             mappings_package.Mappings() for _ in range(len(seq))]
         # count_continues is per position and now arrives one batch at a time.
@@ -1977,7 +2133,8 @@ def para_classify(
                     out_anno, out_res_contig, out_row, out_store,
                     out_qual, out_seq_id, out_cov, out_aa_id, out_resolution, out_res_aa,
                     out_simple_class, batch_seen,
-                    out_no_seq_id, out_bad_contig, counts_array)
+                    out_no_seq_id, out_bad_contig, counts_array,
+                    anno_head, anno_next, anno_covers, sub_infos_bounds, batch_lo)
 
                 counts = counts_array.tolist()
 
@@ -2047,6 +2204,12 @@ def para_classify(
             config.errorlog.add_warning(summarize_bad_contigs(protein_id, bad_contigs))
         del bad_contigs
 
+        if interactions_enabled:
+            # The annotation each position's recommended residue belongs to, -1 for none.
+            chain_key_to_anno = {mmcifParser.make_chain_id(structure_id, chain): anno_index
+                                 for anno_index, (structure_id, chain) in enumerate(zip(anno_structure_id, anno_chain))}
+            rec_anno = np.full(len(seq), -1, dtype=np.int64)
+
         # Every batch has contributed, so each position's aggregate can be closed out.
         set_task_phase('finalize positions')
         for pos, aa1 in enumerate(seq, start = 1):
@@ -2096,9 +2259,6 @@ def para_classify(
                 mappings_obj.structural_features.log_attr_sizes(config.logger, print_values=True, label=f'{pos=} ')
                 mappings_obj.integrated_features.log_attr_sizes(config.logger, print_values=True, label=f'{pos=} ')
 
-            recommendation_order = mappings_obj.recommendation_order
-            mappings_obj.recommendation_order = None
-
             try:
                 rec_res = mappings_obj.recommended_res
                 max_res = mappings_obj.max_seq_res
@@ -2110,14 +2270,15 @@ def para_classify(
                 config.logger.info(f"In para_classify: {protein_id=} before packing recommended struct of {pos=} {mappings_obj.mapping_ids=}")
                 config.logger.info(f"In para_classify: {protein_id=} before packing recommended struct of {pos=} {rec_res=} {max_res=}")
 
+            if interactions_enabled:
+                rec_anno[pos - 1] = chain_key_to_anno.get(position_interactions.recommended_chain_key(rec_res), -1)
+
             packed_recs = pack((rec_res, max_res))
 
             pos_db_id_vec_left, _ = prot_db_id_map[prot_db_id]
             pos_db_id = pos_db_id_vec[(pos_db_id_vec_left + pos) -1]
-            position_value_dict[pos] = [pos_db_id, packed_recs, pack(mappings_obj) ,None]
+            position_value_dict[pos] = (pos_db_id, packed_recs, pack(mappings_obj))
             del mappings_obj
-
-            recommended_complexes.append(recommendation_order)
 
             t_pos_loop = add_to_times(pos_loop_times, t_pos_loop, 'pos loop wrap up')
 
@@ -2139,58 +2300,49 @@ def para_classify(
 
         ts = add_to_times(sub_times, ts, 'main aggregation loop')
 
-        if config.verbosity >= 6:
-            config.logger.info(f"In para_classify: {protein_id=} before calc_mm_features")
-
-        mm_db_dict: dict[str, dict[str, dict[str | int, bytes]]]
-        set_task_phase('mm features')
-        mm_counters: dict = {}
-        mm_db_dict, successful_mm_annotations = calc_mm_features(
-            config, recommended_complexes, known_empty_complexes, counters=mm_counters)
-
-        if config.verbosity >= 6:
-            config.logger.info(f"In para_classify: {protein_id=} after calc_mm_features {len(mm_db_dict)=} {len(successful_mm_annotations)=}")
-
-        ts = add_to_times(sub_times, ts, 'calc mm feats')
-
-        del recommended_complexes
-
-        for pos in successful_mm_annotations:
-            complex_id, chain_id, res = successful_mm_annotations[pos]
-            if chain_id in mm_db_dict[complex_id]:
-                if res in mm_db_dict[complex_id][chain_id]:
-                    # Packed here rather than at lookup time: only these positions need it.
-                    packed_mm_feats = pack_mm_features(mm_db_dict[complex_id][chain_id][res])
-                    if config.verbosity >= 6:
-                        config.logger.info(f'Setting mm_feat_vec {pos} {complex_id} {chain_id} {res}')
-                    position_value_dict[pos][3] = packed_mm_feats
-
-        ts = add_to_times(sub_times, ts, 'add mm feats to value dicts')
-
-        del mm_db_dict
-        del successful_mm_annotations
-
+        value_offset = len(position_values[prot_db_id % 20])
         for pos in position_value_dict:
-            internal_pos_db_id, packed_recs, packed_mappings, packed_mm_feats = position_value_dict[pos]
+            internal_pos_db_id, packed_recs, packed_mappings = position_value_dict[pos]
             pos_db_id = internal_pos_db_id//100
-            # pack_frame, not pack: both halves are already zstd frames, so compressing
-            # the pair again only cost time and grew the blob.
-            position_values[prot_db_id % 20].append((pos_db_id, packed_recs, pack_frame((packed_mappings, packed_mm_feats))))
+            # Position_Data is the packed Mappings frame itself.
+            position_values[prot_db_id % 20].append((pos_db_id, packed_recs, packed_mappings))
 
             #config.logger.info(f'{protein_id=} {prot_db_id=} {pos=} {internal_pos_db_id=} {pos_db_id=} {prot_db_id%20=}')
 
         ts = add_to_times(sub_times, ts, 'transform to value lists')
 
+        if interactions_enabled:
+            n_pos = len(position_value_dict)
+            interacting_values[prot_db_id % 20].extend([None] * n_pos)
+            # The finalize loop writes every position, 1..len(seq) in order, which is what
+            # makes value_offset + p - 1 the slot of position p.
+            if n_pos == len(seq):
+                pos_db_id_vec_left, _ = prot_db_id_map[prot_db_id]
+                rec_indices = np.unique(rec_anno[rec_anno >= 0])
+                rec_slot = np.full(n_pos, -1, dtype=np.int32)
+                rec_slot[rec_anno >= 0] = np.searchsorted(rec_indices, rec_anno[rec_anno >= 0])
+                pending_interactions.add(position_interactions.ProteinNeeds(
+                    db_nr = prot_db_id % 20,
+                    value_offset = value_offset,
+                    pos_ids = np.asarray(pos_db_id_vec[pos_db_id_vec_left:pos_db_id_vec_left + n_pos], dtype=np.int64),
+                    base_candidates = _interaction_base_candidates(
+                        annotation_list, anno_sub_infos, anno_cov, anno_seq_id, anno_structure_rank,
+                        structs_from_db, blob_stores),
+                    rec_slot = rec_slot,
+                    recs = [(annotation_list[anno_index], anno_sub_infos[anno_index]) for anno_index in rec_indices.tolist()],
+                ), interacting_values)
+            del chain_key_to_anno, rec_anno
+
+            ts = add_to_times(sub_times, ts, 'interacting positions')
+
         del position_value_dict
 
-        ts = add_to_times(sub_times, ts, f'delete value dict {config.compute_ppi=}')
+        ts = add_to_times(sub_times, ts, 'delete value dict')
 
-        if config.compute_ppi and not config.fast_pdb_annotation:
+        if not config.fast_pdb_annotation:
             annotation_dict = {}
             for struct_db_id in interface_annotations:
-                fused_id = structure_db_list[struct_db_id]
-                structure_id = fused_id[:-1].decode()
-                chain = fused_id[-1:].decode()
+                structure_id, chain = mmcifParser.split_chain_id(structure_db_list[struct_db_id].decode())
                 if structure_id not in annotation_dict:
                     annotation_dict[structure_id] = []
                 annotation_dict[structure_id].append((chain, struct_db_id))
@@ -2251,6 +2403,7 @@ def para_classify(
         del chain_list_stores, concat_combined_keys_stores, concat_scores_stores
         del anno_structure_id, anno_chain, anno_structure_rank
         del sub_infos_concat, sub_infos_bounds, anno_sub_infos
+        del anno_head, anno_next, anno_covers
         # get_alignment_data read the whole package's alignments up front; this
         # protein's are done with, so they go now rather than at the end of the task.
         del alignments_for_protein
@@ -2263,7 +2416,6 @@ def para_classify(
             n_positions, n_annotations, n_positions * n_annotations,
             prot_continues, sum_mappings, min_mappings, max_mappings,
             tuple(prot_counts),
-            tuple(mm_counters.get(name, 0) for name in MM_COUNTER_NAMES),
             ))
 
         ts = add_to_times(sub_times, ts, 'delete annotation data')
@@ -2277,8 +2429,15 @@ def para_classify(
     times.append(total_sub_times)
     ta = add_to_times(times, ta, 'core aggregation loop')
 
+    if interactions_enabled:
+        set_task_phase('interacting positions')
+        pending_interactions.flush(interacting_values)
+        ta = add_to_times(times, ta, 'interacting positions')
+
     set_task_phase('insert classifications')
-    remote_insert_classifications(position_values, config)
+    remote_insert_classifications(position_values, config, interacting_values)
+    if redundancy_values and config.redundancy_clusters_column_enabled:
+        remote_insert_redundancy_clusters(redundancy_values, config)
 
     ta = add_to_times(times, ta, 'insert classifications')
 
@@ -2479,10 +2638,10 @@ def pack_packages(
         structure_db_list: ray.ObjectRef[np.ndarray[bytes]],
         compl_struct_db_id_matrix,
         compl_db_id_map,
-        known_empty_complexes_store,
         task_tracker: 'Task_tracker | None' = None,
         memory_estimate_of_protein: dict[str, int] | None = None,
         queue_arrays: dict | None = None,
+        structure_groups: ray.ObjectRef | None = None,
         ):
 
     if config.verbosity >= 4:
@@ -2560,7 +2719,7 @@ def pack_packages(
                 config_store, prot_db_id_map, structs_from_db,
                 matrix_stores, backmap_store, structure_db_list,
                 sequence_storage, compl_struct_db_id_matrix, compl_db_id_map,
-                known_empty_complexes_store
+                structure_groups,
             ],
             package_cost = package_cost,
             memory_request = memory_request,
@@ -2708,147 +2867,6 @@ def pack_packages(
         return package, total_times, current_nr_of_remote_structs
 
 
-# Complexes already known to have no MicroMiner entry. mm_lookup answers that with an
-# os.path.isfile - plus up to three isdir/mkdir calls for AlphaFold ids - and the
-# [mm_feats] counters showed ~1.9M lookups a run of which ~98% miss, with the same
-# complexes re-checked for every protein a worker handles. Once a complex comes back
-# empty it stays empty for the run: update_microminer_active defaults to False so
-# nothing creates the entry meanwhile, and when it is on mm_lookup has already tried to
-# build it and failed.
-def _mmdb_header_length(entry_path: str) -> int | None:
-    # Every processed entry starts with the same header line for a given parameter set,
-    # so a file whose size equals that header holds no residue rows at all.
-    try:
-        with open(entry_path, 'rb') as entry_file:
-            return len(entry_file.readline())
-    except OSError:
-        return None
-
-
-def build_known_empty_complexes(config: Config, complex_ids) -> np.ndarray:
-    """Complex ids that yield no MicroMiner features, sorted, for the object store.
-
-    mm_lookup answers "are there features" with a stat plus a parse - and three more
-    stats and mkdirs for AlphaFold ids - which the [mm_feats] counters showed happening
-    ~1.9M times a run. A run can only query the complexes it loaded, so those are probed
-    once here instead of repeatedly in every worker. numpy rather than a set so ray hands
-    it to the workers zero-copy.
-
-    An entry counts as empty two ways: no file at all, or a file that is exactly its
-    header line and so parses to nothing. The second case is the common one - the first
-    version of this only checked for a missing file and left the header-only entries,
-    about 40% of those present, being re-parsed by every worker.
-
-    Deliberately the *empty* set and not the populated one: a complex missing from this
-    array falls through to the normal lookup, so an incomplete or stale array costs time
-    and never correctness. The size test is exact rather than a threshold for the same
-    reason - one residue row makes a file strictly larger than its header.
-    """
-    if config.microminer_exe == '' or config.microminer_db == '':
-        return np.empty(0, dtype='S1')
-
-    empty_ids: list[str] = []
-    n_absent = 0
-    n_header_only = 0
-    header_length: int | None = None
-
-    for complex_id in complex_ids:
-        entry_path = mmdb_entry_path_readonly(
-            complex_id, config.microminer_db,
-            identity = config.microminer_identity,
-            kmer_matching_rate = config.microminer_kmer_matching_rate,
-            fragment_length = config.microminer_fragment_length,
-            k = config.microminer_k)
-
-        if entry_path is None:
-            empty_ids.append(complex_id)
-            n_absent += 1
-            continue
-
-        try:
-            entry_size = os.path.getsize(entry_path)
-        except OSError:
-            empty_ids.append(complex_id)
-            n_absent += 1
-            continue
-
-        if header_length is None:
-            header_length = _mmdb_header_length(entry_path)
-
-        if header_length is not None and entry_size == header_length:
-            empty_ids.append(complex_id)
-            n_header_only += 1
-
-    if config.verbosity >= 4:
-        config.logger.info(
-            f'[mm_feats] probe: {n_absent:_} complexes without an entry, '
-            f'{n_header_only:_} with a header-only entry, header={header_length} bytes')
-
-    if len(empty_ids) == 0:
-        return np.empty(0, dtype='S1')
-
-    # dtype='S' sizes itself to the longest id, so nothing is truncated into a match it
-    # should not have.
-    return np.sort(np.array(empty_ids, dtype='S'))
-
-
-def is_known_empty_complex(known_empty_complexes: np.ndarray, complex_id: str) -> bool:
-    if known_empty_complexes.shape[0] == 0:
-        return False
-    encoded = complex_id.encode()
-    position = np.searchsorted(known_empty_complexes, encoded)
-    return bool(position < known_empty_complexes.shape[0] and known_empty_complexes[position] == encoded)
-
-
-_mm_empty_complexes: set[str] = set()
-_mm_lookups_attempted: int = 0
-_mm_lookups_served_from_cache: int = 0
-
-
-def mm_lookup_cache_stats() -> tuple[int, int, int]:
-    return _mm_lookups_attempted, _mm_lookups_served_from_cache, len(_mm_empty_complexes)
-
-
-def single_mm_lookup(package: set[str], config: Config, known_empty_complexes: np.ndarray | None = None)-> dict[str, dict[str, dict[str | int, bytes]]]:
-    global _mm_lookups_attempted, _mm_lookups_served_from_cache
-
-    complex_feature_dict_dict: dict[str, dict[str, dict[str | int, bytes]]] = {}
-    feature_dict: dict[str, dict[str | int, list[int | float | None]]]
-    # The raw feature lists are kept as they come out of the lookup. Only the handful
-    # of residues that end up in successful_mm_annotations are ever read back, so
-    # building a Microminer_features object and packing it here - for every residue of
-    # every chain of every complex fetched - was work thrown away for all but a few.
-    # The dict shape and keys are unchanged, the membership tests still work.
-    for complex_id in package:
-        _mm_lookups_attempted += 1
-
-        if complex_id in _mm_empty_complexes or (
-                known_empty_complexes is not None
-                and is_known_empty_complex(known_empty_complexes, complex_id)):
-            _mm_lookups_served_from_cache += 1
-            complex_feature_dict_dict[complex_id] = {}
-            continue
-
-        feature_dict, _ = mm_lookup(complex_id, config, n_sub_procs = 1)
-
-        if len(feature_dict) == 0:
-            _mm_empty_complexes.add(complex_id)
-
-        complex_feature_dict_dict[complex_id] = {}
-        for chain in feature_dict:
-            if chain not in complex_feature_dict_dict[complex_id]:
-                complex_feature_dict_dict[complex_id][chain] = {}
-            for res_id in feature_dict[chain]:
-                if res_id not in complex_feature_dict_dict[complex_id][chain]:
-                    complex_feature_dict_dict[complex_id][chain][res_id] = feature_dict[chain][res_id]
-    return complex_feature_dict_dict
-
-
-def pack_mm_features(raw_feature_values) -> bytes:
-    microminer_features = mappings_package.Microminer_features()
-    microminer_features.set_values(raw_feature_values)
-    return pack(microminer_features)
-
 class GcTimer:
     """Garbage collections and the time they took while started, from gc.callbacks."""
 
@@ -2958,9 +2976,8 @@ def classification(
     size_sorted: list[tuple[str, int]] = sorted(size_sorted, reverse=True, key=lambda x: x[1])
 
     # Always the ray path. The `else` branch below cannot run: every variable it hands
-    # to pack_packages - compl_struct_db_id_matrix, compl_db_id_map,
-    # known_empty_complexes_store - is built inside the `if para:` block above it, so it
-    # raises UnboundLocalError on the first one. Reviving it means hoisting that whole
+    # to pack_packages - compl_struct_db_id_matrix, compl_db_id_map - is built inside the
+    # `if para:` block above it, so it raises UnboundLocalError on the first one. Reviving it means hoisting that whole
     # preparation section out, not flipping this flag.
     #
     # Nothing is lost by that: read_only never reaches classification at all (core skips
@@ -3025,15 +3042,6 @@ def classification(
         setup_gc = GcTimer().start()
         prot_db_id_map_store = ray.put((prot_db_id_map, concat_pos_db_ids))
 
-        # Probed once here rather than in every worker; see build_known_empty_complexes.
-        known_empty_complexes = build_known_empty_complexes(config, proteins.complexes.keys())
-        known_empty_complexes_store = ray.put(known_empty_complexes)
-
-        if config.verbosity >= 4:
-            config.logger.info(
-                f'[mm_feats] probed {len(proteins.complexes):_} complexes, '
-                f'{known_empty_complexes.shape[0]:_} have no MicroMiner entry')
-
         t_class = add_to_times(class_times, t_class, label = 'prepare db_id store')
 
         structure_store_db_dict: dict[int, tuple[str, str]] = {}
@@ -3052,7 +3060,11 @@ def classification(
         compl_db_id_map: np.ndarray[np.int32] = np.full(proteins.max_internal_struct_db_id+100, -1, dtype=np.int32)
         
         if len(proteins.complexes) > 0:
-            max_number_of_chains = max([len(proteins.complexes[structure_id].chains) for structure_id in proteins.complexes])
+            # The kept chains of a complex, plus one column for the partner its symmetry copies
+            # stand for (see below); the copies themselves have no Structure.
+            max_number_of_chains = max([
+                len(proteins.complexes[structure_id].chains) - len(proteins.complexes[structure_id].chain_origins)
+                for structure_id in proteins.complexes]) + 1
             try:
                 max_compl_db_id = max([proteins.complexes[structure_id].database_id for structure_id in proteins.complexes if proteins.complexes[structure_id].database_id is not None])
             except ValueError:
@@ -3110,6 +3122,9 @@ def classification(
         # complex is then walked once, rather than once for each of up to 20 db_nr that reach
         # it: 20.9M chain iterations on a whole-PDB chunk.
         chain_ids_of_complex: dict[int, list[int]] = {}
+        # Per complex db id, filled on the same first visit: the types of its nucleic acid and
+        # peptide chains, part of the interaction context of the redundancy groups.
+        polymers_of_complex: dict[int, frozenset] = {}
 
         # This loop took 943s on a whole-PDB chunk with every core idle, far more than its
         # visible work, and it creates millions of small objects next to the driver's huge
@@ -3186,9 +3201,12 @@ def classification(
                             config.logger.info(f'{protein_id=} {structure_id=} {compl_db_id=} {compl_obj.chains=}')
 
                         chain_ids = []
+                        polymers = set()
                         for c_chain, c_chain_type in compl_obj.chains.items():
                             chain_loop_counter += 1
                             if c_chain_type != 'Protein':
+                                if c_chain_type in redundancy.CONTEXT_POLYMER_TYPES:
+                                    polymers.add(c_chain_type)
                                 continue
                             c_struct = struct_chains.get(c_chain)
                             if c_struct is None:
@@ -3199,11 +3217,27 @@ def classification(
 
                             structure_store_db_dict[c_structure_database_id] = (structure_id, c_chain)
                             compl_struct_db_id_matrix[compl_db_id][len(chain_ids)] = c_structure_database_id
-                            structure_db_list_entries[c_structure_database_id] = f'{structure_id}{c_chain}'
+                            # '<structure id>:<chain>', see mmcifParser.make_chain_id: chain names
+                            # can be longer than one character.
+                            structure_db_list_entries[c_structure_database_id] = mmcifParser.make_chain_id(structure_id, c_chain)
                             compl_db_id_map[c_structure_database_id] = compl_db_id
                             chain_ids.append(c_structure_database_id)
 
+                        # A kept chain with a symmetry copy next to it (a symmetric homodimer)
+                        # has an interface partner without a Structure of its own: the copy is
+                        # mapped through the kept chain's structure (mmcifParser.make_partner_chain).
+                        # Its structure goes into the row once more, so the complex counts as
+                        # multi chain wherever the row is counted; every loop over the row
+                        # treats a repeated id like the first.
+                        copy_original = complex_package.stored_copy_original(compl_obj, struct_chains)
+                        if copy_original is not None and len(chain_ids) > 0 and len(chain_ids) < compl_struct_db_id_matrix.shape[1]:
+                            original_db_id = struct_chains[copy_original].database_id
+                            compl_struct_db_id_matrix[compl_db_id][len(chain_ids)] = original_db_id
+                            chain_ids.append(original_db_id)
+
                         chain_ids_of_complex[compl_db_id] = chain_ids
+                        if polymers:
+                            polymers_of_complex[compl_db_id] = frozenset(polymers)
                         part4_seconds['first visits'] += time.perf_counter() - t_first
 
                     # Only the keys are read (getBackmaps), in insertion order.
@@ -3271,6 +3305,16 @@ def classification(
         if config.verbosity >= 6:
             config.logger.info(f'{structure_db_list=}')
             config.logger.info(f'{structure_id_store_indeces=}')
+
+        # Before the two go into the object store: the groups are read off them here.
+        structure_groups = redundancy.compute_structure_groups(
+            config, list(structure_store_db_dict.keys()), compl_db_id_map, compl_struct_db_id_matrix,
+            polymers_of_complex, len(compl_db_id_map))
+        del polymers_of_complex
+        if structure_groups is not None:
+            structure_groups = ray.put(structure_groups)
+
+        t_class = add_to_times(class_times, t_class, label = 'redundancy groups')
 
         compl_struct_db_id_matrix = ray.put(compl_struct_db_id_matrix)
         compl_db_id_map = ray.put(compl_db_id_map)
@@ -3364,10 +3408,10 @@ def classification(
                                                                                 backmap_store, current_nr_of_remote_structs, total_cost,
                                                                                 structure_db_list,
                                                                                 compl_struct_db_id_matrix, compl_db_id_map,
-                                                                                known_empty_complexes_store,
                                                                                 task_tracker = task_tracker,
                                                                                 memory_estimate_of_protein = memory_estimate_of_protein,
-                                                                                queue_arrays = queue_arrays)
+                                                                                queue_arrays = queue_arrays,
+                                                                                structure_groups = structure_groups)
         total_packaging_times = aggregate_times(total_packaging_times, packaging_times)
         #if send_packages >= config.proc_n:
         #    break
@@ -3386,8 +3430,7 @@ def classification(
                                                                                     False, None, config.proc_n,
                                                                                     (prot_db_id_map, concat_pos_db_ids), None,
                                                                                     None, 0, total_cost,
-                                                                                    compl_struct_db_id_matrix, compl_db_id_map,
-                                                                                    known_empty_complexes_store)
+                                                                                    compl_struct_db_id_matrix, compl_db_id_map)
         
         class_times.append(packaging_times)
         t_class = add_to_times(class_times, t_class, label = 'serialized pack_packages')
@@ -3524,10 +3567,10 @@ def classification(
                                                                                     backmap_store, current_nr_of_remote_structs, total_cost,
                                                                                     structure_db_list,
                                                                                     compl_struct_db_id_matrix, compl_db_id_map,
-                                                                                    known_empty_complexes_store,
                                                                                     task_tracker = task_tracker,
                                                                                     memory_estimate_of_protein = memory_estimate_of_protein,
-                                                                                queue_arrays = queue_arrays)
+                                                                                queue_arrays = queue_arrays,
+                                                                                structure_groups = structure_groups)
                 ret_times = aggregate_times(ret_times, packaging_times)
                 dispatch_stalled = classification_dispatch_stalled(sent_before, send_packages)
                 log_parallelism('re-dispatch')
@@ -3559,7 +3602,7 @@ def classification(
             # whether a further optimisation is worth anything.
             skip_labels = (
                 'alignment KeyError', 'pos out of sub_infos', 'alignment gap',
-                'no seq_id', 'no store_index', '(unused 5)',
+                'no seq_id', 'no store_index', 'redundant (cluster member)',
                 '(unused 6)', '(unused 7)', 'res_info None', 'no res_aa',
                 )
             n_prots = len(stats_list)
@@ -3580,10 +3623,6 @@ def classification(
             for label, count in zip(skip_labels, tot_counts):
                 if count > 0:
                     config.logger.info(f'[para_classify][loop]   skip {label:>22}: {count:_} ({100.0*count/max(tot_iters,1):.1f}%)')
-
-            mm_line = mm_feats_summary(stats_list)
-            if mm_line is not None:
-                config.logger.info(mm_line)
 
         if config.verbosity >= 4:
             stats_list = sorted(stats_list, key=lambda x:x[2], reverse=True)
@@ -3611,6 +3650,7 @@ def classification(
     del structure_db_list
     del compl_struct_db_id_matrix
     del compl_db_id_map
+    del structure_groups
     del proteins.seq_store
 
     if background_insert_residues_process is not None:
@@ -3622,202 +3662,3 @@ def classification(
 
     if config.verbosity >= 2:
         print_times(class_times, label = 'classification', logger =config.logger)
-
-def _depth_summary(success_depths: list[int]) -> str:
-    if len(success_depths) == 0:
-        return 'none'
-    ordered = sorted(success_depths)
-    def at(fraction: float) -> int:
-        return ordered[min(len(ordered) - 1, int(fraction * len(ordered)))]
-    return (f'n={len(ordered)},p50={at(0.5)},p90={at(0.9)},p99={at(0.99)},'
-            f'max={ordered[-1]},within10={sum(1 for d in ordered if d < 10)}')
-
-
-# The counters calc_mm_features fills in, in the order para_classify's per-protein stats carry
-# them and the driver sums them into the [para_classify][mm_feats] line.
-MM_COUNTER_NAMES = ('positions', 'rounds', 'complexes_looked_up', 'served_from_cache',
-                    'files_parsed', 'lookup_seconds', 'total_seconds', 'successful',
-                    'depth_0', 'depth_1_2', 'depth_3_9', 'depth_10_plus')
-
-
-def mm_feats_summary(stats_list: list) -> str | None:
-    """The [para_classify][mm_feats] line: calc_mm_features' counters summed over a chunk.
-
-    MicroMiner features were 69% of the classification task time on a whole-PDB chunk, and
-    their counters only existed per protein at verbosity 4. None when no protein carries them.
-    """
-    mm_rows = [entry[11] for entry in stats_list if len(entry) > 11]
-    if not mm_rows:
-        return None
-    mm = dict(zip(MM_COUNTER_NAMES, (sum(row[i] for row in mm_rows)
-                                     for i in range(len(MM_COUNTER_NAMES)))))
-    protein_seconds = sum(entry[2] for entry in stats_list)
-    return (
-        f'[para_classify][mm_feats] proteins={len(mm_rows)} '
-        f'seconds={mm["total_seconds"]:_.0f} ({100.0*mm["total_seconds"]/max(protein_seconds, 1e-9):.1f}% of protein time), '
-        f'lookup={mm["lookup_seconds"]:_.0f}s ({100.0*mm["lookup_seconds"]/max(mm["total_seconds"], 1e-9):.1f}%) '
-        f'positions={mm["positions"]:_} complexes_looked_up={mm["complexes_looked_up"]:_} '
-        f'files_parsed={mm["files_parsed"]:_} served_from_cache={mm["served_from_cache"]:_} '
-        f'rounds={mm["rounds"]:_} successful={mm["successful"]:_} '
-        f'({100.0*mm["successful"]/max(mm["positions"], 1):.1f}% of positions) '
-        f'depths 0={mm["depth_0"]:_} 1-2={mm["depth_1_2"]:_} 3-9={mm["depth_3_9"]:_} '
-        f'10+={mm["depth_10_plus"]:_}'
-    )
-
-
-def calc_mm_features(
-        config,
-        recommended_complexes: list[list[tuple[str, str, int | str]]],
-        known_empty_complexes: np.ndarray | None = None,
-        counters: dict | None = None,
-        )-> tuple[dict[str, dict[str, dict[str | int, bytes]]], dict[int, tuple[str, str, str | int]]]:
-    """counters, when given, is filled with MM_COUNTER_NAMES: what this protein's lookups cost
-    and found, at any verbosity, for the per-chunk summary."""
-    mm_db_dict: dict[str, dict[str, dict[str | int, bytes]]] = {}
-    successful_mm_annotations: dict[int, tuple[str, str, str | int]] = {}
-    t_total = time.perf_counter()
-    if counters is not None:
-        for name in MM_COUNTER_NAMES:
-            counters[name] = 0
-    if config.microminer_exe != '':
-        attempted_before = _mm_lookups_attempted
-        served_before = _mm_lookups_served_from_cache
-        lookup_seconds = 0.0
-        mm_inputs: set[str] = set()
-        processed_complexes = set()
-        rec_complex_pos_dict = {}
-        
-        for pos, recommendation_order in enumerate(recommended_complexes):
-            if recommendation_order is None:
-                continue
-            if len(recommendation_order) > 0:
-                recommended_structure_triple = recommendation_order[0]
-                complex_id = recommended_structure_triple[0]
-                mm_inputs.add(complex_id)
-                processed_complexes.add(complex_id)
-                if complex_id not in rec_complex_pos_dict:
-                    rec_complex_pos_dict[complex_id] = []
-                rec_complex_pos_dict[complex_id].append((pos, 0))
-
-        # Work counters: how many complexes get looked up, over how many expansion
-        # rounds, and how many of those lookups actually yield a used annotation.
-        n_lookup_rounds = 0
-        n_complexes_looked_up = len(mm_inputs)
-        # How far down the quality-ordered recommendation list each position had to go
-        # before it resolved. This is what decides whether the walk can be capped, and
-        # at what depth.
-        success_depths: list[int] = []
-
-        t_lookup = time.perf_counter()
-        complex_feature_dict_dict: dict[str, dict[str, dict[str | int, bytes]]] = single_mm_lookup(mm_inputs, config, known_empty_complexes)
-        lookup_seconds += time.perf_counter() - t_lookup
-
-        while len(mm_inputs) > 0:
-            n_lookup_rounds += 1
-            new_mm_inputs = set()
-            n_empty = 0
-            for complex_id in complex_feature_dict_dict:
-                feature_dict = complex_feature_dict_dict[complex_id]
-
-                if len(feature_dict) == 0:
-                    n_empty += 1
-                    for (pos, current_try) in rec_complex_pos_dict[complex_id]:
-                        stay_in_loop = True
-                        next_try = current_try + 1
-                        while len(recommended_complexes[pos]) > next_try and stay_in_loop:
-                            recommended_structure_triple = recommended_complexes[pos][next_try]
-                            complex_id, chain_id, res = recommended_structure_triple
-
-                            if complex_id in mm_db_dict:
-                                if (chain_id, res) in mm_db_dict[complex_id]:
-                                    successful_mm_annotations[pos] = complex_id, chain_id, res
-                                    success_depths.append(next_try)
-                                    stay_in_loop = False
-                                else:
-                                    next_try += 1
-                            elif complex_id not in processed_complexes:
-                                new_mm_inputs.add(complex_id)
-                                processed_complexes.add(complex_id)
-                                if complex_id not in rec_complex_pos_dict:
-                                    rec_complex_pos_dict[complex_id] = []
-                                rec_complex_pos_dict[complex_id].append((pos, next_try))
-                                stay_in_loop = False
-                            else:
-                                next_try += 1
-
-                else:
-                    mm_db_dict[complex_id] = feature_dict
-                    for (pos, current_try) in rec_complex_pos_dict[complex_id]:
-                        recommended_structure_triple = recommended_complexes[pos][current_try]
-                        complex_id, chain_id, res = recommended_structure_triple
-                        if chain_id in feature_dict:
-                            if res in feature_dict[chain_id]:
-                                successful_mm_annotations[pos] = complex_id, chain_id, res
-                                success_depths.append(current_try)
-                                success = True
-                            else:
-                                success = False
-                        else:
-                            success = False
-                        if not success:
-                            next_try = current_try + 1
-                            stay_in_loop = True
-                            while len(recommended_complexes[pos]) > next_try and stay_in_loop:
-                                recommended_structure_triple = recommended_complexes[pos][next_try]
-                                complex_id, chain_id, res = recommended_structure_triple
-                                if complex_id in mm_db_dict:
-                                    successful_mm_annotations[pos] = complex_id, chain_id, res
-                                    success_depths.append(next_try)
-                                    stay_in_loop = False
-                                elif complex_id not in processed_complexes:
-                                    new_mm_inputs.add(complex_id)
-                                    processed_complexes.add(complex_id)
-                                    if complex_id not in rec_complex_pos_dict:
-                                        rec_complex_pos_dict[complex_id] = []
-                                    rec_complex_pos_dict[complex_id].append((pos, next_try))
-                                    stay_in_loop = False
-                                else:
-                                    next_try += 1
-
-            if config.verbosity >= 6:
-                config.logger.info(f'MicroMiner-lookup succesful for {len(mm_inputs) - n_empty} Complexes.')
-            
-            mm_inputs = new_mm_inputs
-            n_complexes_looked_up += len(mm_inputs)
-            t_lookup = time.perf_counter()
-            complex_feature_dict_dict = single_mm_lookup(mm_inputs, config, known_empty_complexes)
-            lookup_seconds += time.perf_counter() - t_lookup
-
-        if counters is not None:
-            served = _mm_lookups_served_from_cache - served_before
-            counters['positions'] = sum(1 for order in recommended_complexes if order)
-            counters['rounds'] = n_lookup_rounds
-            counters['complexes_looked_up'] = n_complexes_looked_up
-            counters['served_from_cache'] = served
-            counters['files_parsed'] = (_mm_lookups_attempted - attempted_before) - served
-            counters['lookup_seconds'] = lookup_seconds
-            counters['successful'] = len(successful_mm_annotations)
-            for depth in success_depths:
-                if depth == 0:
-                    counters['depth_0'] += 1
-                elif depth <= 2:
-                    counters['depth_1_2'] += 1
-                elif depth <= 9:
-                    counters['depth_3_9'] += 1
-                else:
-                    counters['depth_10_plus'] += 1
-
-        if config.verbosity >= 4:
-            n_residues_held = sum(len(chains) for complex_chains in mm_db_dict.values() for chains in complex_chains.values())
-            config.logger.info(
-                f'[mm_feats] positions={len(recommended_complexes):_} rounds={n_lookup_rounds} '
-                f'complexes_looked_up={n_complexes_looked_up:_} complexes_with_data={len(mm_db_dict):_} '
-                f'residues_held={n_residues_held:_} successful_annotations={len(successful_mm_annotations):_} '
-                f'lookup_cache={_mm_lookups_served_from_cache:_}/{_mm_lookups_attempted:_} '
-                f'known_empty={len(_mm_empty_complexes):_} '
-                f'depths={_depth_summary(success_depths)}'
-            )
-
-    if counters is not None:
-        counters['total_seconds'] = time.perf_counter() - t_total
-    return mm_db_dict, successful_mm_annotations

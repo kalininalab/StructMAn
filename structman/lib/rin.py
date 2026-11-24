@@ -4,6 +4,8 @@ import sys
 import shutil
 import traceback
 import time
+from dataclasses import dataclass
+
 import numpy as np
 from numba import njit
 from typing import Literal
@@ -11,8 +13,9 @@ from typing import Literal
 from structman.base_utils.config_class import Config
 from structman.base_utils.base_utils import is_alphafold_model, Residue_Map, Slotted_obj
 from structman.lib.rin_utils import calcRIN, get_entry_path, call_in_out_flow
-from structman.lib.sdsc.consts import residues, ligands
 from structman.lib.database.afdb_retrieval import get_afdb_rin_and_cent
+from structman.lib.rin_engine import constants as rin_constants
+from structman.lib.rin_engine import metrics as rin_metrics
 
 
 class Interaction_type(Slotted_obj):
@@ -528,97 +531,72 @@ class Interaction_profile(Slotted_obj):
             return self._class, self._simple_class
 
 
-# --- canonical encoded-profile layout ----------------------------------------
+# --- the encoded profile ------------------------------------------------------
 #
-# An Interaction_profile round-trips losslessly through its 132-float encoding
-# (set_data_from_list -> to_list is the identity), so the flat array is not a
-# serialisation of the profile - it *is* the profile, and the 15-object tree is
-# a transient on either side of it. Everything that only reads a profile can
-# therefore work off the array and skip the tree entirely.
+# The interaction profile of a residue, from its RIN (structman.lib.rin_engine): one
+# [degree, score] pair per own side (main chain, side chain), interaction family and partner
+# category. The degree is the number of RIN edges of the cell - residue pairs per atom class
+# pair - and the score their summed score: contact area in A^2 for the contact family, the number
+# of atom (or ring) pairs for every other family. 2 x 14 x 12 x 2 = 672 values, NaN in the cells
+# a residue has no edge in.
 #
-# PROFILE_INDEX maps each (chain_type, bond_type, interaction_type) to the flat
-# index of its degree; the matching score lives at that index + 1. The table is
-# read back out of the real set_data_from_list/getDegree/getScore path with a
-# sentinel array, so it cannot drift from the class definitions above, and the
-# import-time checks below fail loudly if the layout ever changes shape.
+# Partner categories: the residue's own chain by sequence distance (neighbor < 2, short < 6, long
+# otherwise), small molecules (ligand, ion, metal, Sugar) and other chains by their type
+# (Protein, DNA, RNA, Peptide, and Homomer for a chain of the same entity, symmetry copies
+# included).
+#
+# The flat array is the profile. The object tree of the RINerator era (Interaction_profile above)
+# describes a different, retired layout and is not used for it.
 
-PROFILE_ENCODED_LENGTH: int = 132
+PROFILE_SIDES: tuple[str, ...] = ('mc', 'sc')
+PROFILE_FAMILIES: tuple[str, ...] = tuple(rin_constants.FAMILY_NAMES)
+INTRACHAIN_PARTNERS: tuple[str, ...] = ('neighbor', 'short', 'long')
+PROFILE_PARTNERS: tuple[str, ...] = INTRACHAIN_PARTNERS + (
+    'ligand', 'ion', 'metal', 'Sugar', 'Protein', 'DNA', 'RNA', 'Peptide', 'Homomer')
+NON_INTRA_PARTNERS: tuple[str, ...] = PROFILE_PARTNERS[len(INTRACHAIN_PARTNERS):]
 
+_N_SIDES = len(PROFILE_SIDES)
+_N_FAMILIES = len(PROFILE_FAMILIES)
+_N_PARTNERS = len(PROFILE_PARTNERS)
 
-def _build_profile_index_table() -> dict[tuple[str, str, str], int]:
-    sentinel = list(range(PROFILE_ENCODED_LENGTH))
-    probe = Interaction_profile()
-    probe.set_data_from_list(sentinel)
+PROFILE_CELLS: int = _N_SIDES * _N_FAMILIES * _N_PARTNERS
+PROFILE_ENCODED_LENGTH: int = 2 * PROFILE_CELLS
 
-    table: dict[tuple[str, str, str], int] = {}
-    covered: set[int] = set()
+CONTACT_FAMILY: str = PROFILE_FAMILIES[rin_constants.CONTACT]
+HBOND_FAMILY: str = PROFILE_FAMILIES[rin_constants.HBOND]
 
-    for chain_type in sorted(chain_types):
-        for bond_type in sorted(bond_types):
-            for interaction_type in sorted(interaction_types):
-                degree = probe.getDegree(chain_type, bond_type, interaction_type)
-                score = probe.getScore(chain_type, bond_type, interaction_type)
-                try:
-                    degree_index = int(degree)
-                    score_index = int(score)
-                except (TypeError, ValueError):
-                    raise RuntimeError(
-                        f'encoded profile layout probe failed for {chain_type=} {bond_type=} {interaction_type=}'
-                    )
-
-                if score_index != degree_index + 1:
-                    raise RuntimeError(
-                        f'encoded profile layout is not [degree, score] adjacent for '
-                        f'{chain_type=} {bond_type=} {interaction_type=}: {degree_index=} {score_index=}'
-                    )
-
-                table[(chain_type, bond_type, interaction_type)] = degree_index
-                covered.add(degree_index)
-                covered.add(score_index)
-
-    if len(covered) != PROFILE_ENCODED_LENGTH:
-        raise RuntimeError(
-            f'encoded profile layout does not tile its {PROFILE_ENCODED_LENGTH} values '
-            f'exactly once: covered {len(covered)}'
-        )
-
-    return table
+_PARTNER_INDEX: dict[str, int] = {partner: index for index, partner in enumerate(PROFILE_PARTNERS)}
 
 
-PROFILE_INDEX: dict[tuple[str, str, str], int] = _build_profile_index_table()
+def profile_cell(side_index: int, family_index: int, partner_index: int) -> int:
+    return (side_index * _N_FAMILIES + family_index) * _N_PARTNERS + partner_index
 
 
-def profile_degree_index(chain_type: str, bond_type: str, interaction_type: str) -> int:
-    return PROFILE_INDEX[(chain_type, bond_type, interaction_type)]
+PROFILE_INDEX: dict[tuple[str, str, str], int] = {
+    (side, family, partner): 2 * profile_cell(side_index, family_index, partner_index)
+    for side_index, side in enumerate(PROFILE_SIDES)
+    for family_index, family in enumerate(PROFILE_FAMILIES)
+    for partner_index, partner in enumerate(PROFILE_PARTNERS)
+}
+
+assert sorted(PROFILE_INDEX.values()) == list(range(0, PROFILE_ENCODED_LENGTH, 2)), 'the profile layout does not tile'
 
 
-def profile_score_index(chain_type: str, bond_type: str, interaction_type: str) -> int:
-    return PROFILE_INDEX[(chain_type, bond_type, interaction_type)] + 1
+def profile_degree_index(side: str, family: str, partner: str) -> int:
+    return PROFILE_INDEX[(side, family, partner)]
+
+
+def profile_score_index(side: str, family: str, partner: str) -> int:
+    return PROFILE_INDEX[(side, family, partner)] + 1
 
 
 # --- the stored profile ------------------------------------------------------
 #
-# RIN_based_features.profile used to hold the whole object tree, built by
-# set_data_from_list off a flat 132 value array and read back through four levels
-# of string dispatch. That tree cost 69us per position to pack and unpack, and the
-# 66 values add_to_output_object reads out of it cost 218us per SNV, none of which
-# buys anything the flat form does not already carry. The slot holds the flat list
-# now and the tree is only built where something still needs the object.
-#
-# set_data_from_list is not a plain copy, so the flat form is not the encoded array
-# either: it truncates every degree with int(), and a NaN degree raises ValueError
-# there and lands on 0. Normalising once on the way in keeps every reader below a
-# bare index, and makes the stored list exactly what to_list() used to return.
-
-# Each degree sits at an even index with its score directly after it. That follows
-# from PROFILE_INDEX tiling all 132 values with 66 adjacent [degree, score] pairs,
-# which _build_profile_index_table checks, but the pairing is what the loop below
-# relies on, so it is spelled out.
-assert all(index % 2 == 0 for index in PROFILE_INDEX.values()), 'profile degrees are not at even indices'
-
+# RIN_based_features.profile holds the flat list. Degrees are stored truncated to int, a missing
+# (NaN) degree as 0, so every reader below is a bare index.
 
 def stored_profile_from_encoded(encoded_profile) -> list:
-    """The flat form Interaction_profile.to_list() produced, without the tree."""
+    """The flat stored form of an encoded profile: degrees as int, missing degrees 0."""
     try:
         values = encoded_profile.tolist()
     except AttributeError:
@@ -626,8 +604,8 @@ def stored_profile_from_encoded(encoded_profile) -> list:
 
     for degree_position in range(0, PROFILE_ENCODED_LENGTH, 2):
         try:
-            # int() and not trunc(): None still has to raise TypeError here, the way
-            # set_data_from_list did, rather than being quietly read as a degree.
+            # int() and not trunc(): None still has to raise TypeError here rather than being
+            # quietly read as a degree.
             values[degree_position] = int(values[degree_position])
         except ValueError:
             values[degree_position] = 0
@@ -635,52 +613,94 @@ def stored_profile_from_encoded(encoded_profile) -> list:
     return values
 
 
-# The three values add_to_output_object reads per (chain type, interaction type):
-# the combi score, which getCombiScore nansums over cnt/hbond/ovl; the combi degree,
-# which getCombiDegree adds over the same three; and the hbond score on its own.
-# Names and index triples are both fixed, so they are laid out once here in the
-# order the output object is filled.
-PROFILE_OUTPUT_CHAIN_TYPES: tuple[str, ...] = ('mc', 'sc')
-PROFILE_OUTPUT_INTERACTION_TYPES: tuple[str, ...] = (
-    'neighbor', 'short', 'long', 'ligand', 'ion', 'metal',
-    'Protein', 'DNA', 'RNA', 'Peptide', 'Homomer')
-PROFILE_OUTPUT_BOND_TYPES: tuple[str, ...] = ('cnt', 'hbond', 'ovl')
+# --- the profile as position features ------------------------------------------
+#
+# Every cell (side, family, partner) of the aggregated profile is a feature of its own, twice:
+#
+#   '<side> <family> <partner> area|count'  its mean score over the mapped structures that have the
+#                                           interaction: the contact area in A^2 for the contact
+#                                           family, the number of atom (or ring) pairs for the others
+#   '<side> <family> <partner> presence'    in how many of the mapped structures it occurs: the
+#                                           quality-weighted fraction of the mappings with a RIN
+#                                           (sdsc.mappings.accumulate_profile_presence)
+#
+# The mean alone hides how rare an interaction is - one ionic bond among 100 mapped structures
+# gives the same mean as one in every structure - which is what the presence is for. Plus, per
+# side and partner, the degree summed over the families ('<side> <partner> degree').
+
+PROFILE_CELL_KEYS: tuple[tuple[str, str, str], ...] = tuple(
+    (side, family, partner)
+    for side in PROFILE_SIDES
+    for family in PROFILE_FAMILIES
+    for partner in PROFILE_PARTNERS
+)
+
+assert all(PROFILE_INDEX[key] == 2 * cell for cell, key in enumerate(PROFILE_CELL_KEYS)), 'the cells are not in profile order'
 
 
-def _build_profile_output_layout() -> tuple[tuple, ...]:
-    layout = []
-    for chain_type in PROFILE_OUTPUT_CHAIN_TYPES:
-        for interaction_type in PROFILE_OUTPUT_INTERACTION_TYPES:
-            degree_indices = tuple(
-                profile_degree_index(chain_type, bond_type, interaction_type)
-                for bond_type in PROFILE_OUTPUT_BOND_TYPES)
-            layout.append((
-                f'{chain_type} {interaction_type} score',
-                f'{chain_type} {interaction_type} degree',
-                f'{chain_type} {interaction_type} H-bond score',
-                tuple(index + 1 for index in degree_indices),
-                degree_indices,
-                profile_score_index(chain_type, 'hbond', interaction_type),
-            ))
-    return tuple(layout)
+def profile_value_name(side: str, family: str, partner: str) -> str:
+    unit = 'area' if family == CONTACT_FAMILY else 'count'
+    return f'{side} {family} {partner} {unit}'
 
 
-PROFILE_OUTPUT_LAYOUT: tuple[tuple, ...] = _build_profile_output_layout()
+def profile_presence_name(side: str, family: str, partner: str) -> str:
+    return f'{side} {family} {partner} presence'
 
-# Same names in the same order, for the branch that has no profile to read.
-PROFILE_OUTPUT_FEATURE_NAMES: tuple[str, ...] = tuple(
-    name for entry in PROFILE_OUTPUT_LAYOUT for name in entry[:3])
+
+def profile_degree_name(side: str, partner: str) -> str:
+    return f'{side} {partner} degree'
+
+
+PROFILE_VALUE_NAMES: tuple[str, ...] = tuple(profile_value_name(*key) for key in PROFILE_CELL_KEYS)
+PROFILE_PRESENCE_NAMES: tuple[str, ...] = tuple(profile_presence_name(*key) for key in PROFILE_CELL_KEYS)
+PROFILE_DEGREE_LAYOUT: tuple[tuple[str, tuple[int, ...]], ...] = tuple(
+    (profile_degree_name(side, partner), tuple(profile_degree_index(side, family, partner) for family in PROFILE_FAMILIES))
+    for side in PROFILE_SIDES
+    for partner in PROFILE_PARTNERS
+)
+PROFILE_DEGREE_NAMES: tuple[str, ...] = tuple(name for name, _ in PROFILE_DEGREE_LAYOUT)
+
+# The feature table columns of the profile, in this order: the degrees, then per cell its value
+# and its presence.
+PROFILE_OUTPUT_FEATURE_NAMES: tuple[str, ...] = PROFILE_DEGREE_NAMES + tuple(
+    name for pair in zip(PROFILE_VALUE_NAMES, PROFILE_PRESENCE_NAMES) for name in pair)
+
+
+def _format_value(value) -> str:
+    # 672 of these per row: a missing (NaN) or zero value is written as a bare 0, the rest with
+    # four significant digits.
+    if value is None or value != value or value == 0:
+        return '0'
+    return f'{value:.4g}'
+
+
+def profile_output_values(profile, presence) -> list[str]:
+    """The values of PROFILE_OUTPUT_FEATURE_NAMES as strings.
+
+    profile is the stored flat profile (stored_profile_from_encoded), presence the PROFILE_CELLS
+    fractions or None. Without a profile every column is '-'; without presence (positions
+    aggregated before presence existed) the presence columns are.
+    """
+    if profile is None:
+        return ['-'] * len(PROFILE_OUTPUT_FEATURE_NAMES)
+    profile = as_stored_profile(profile)
+
+    values: list[str] = []
+    for _, degree_indices in PROFILE_DEGREE_LAYOUT:
+        # Degrees were truncated to int on the way in, so this stays an int sum.
+        degree = 0
+        for index in degree_indices:
+            degree += profile[index]
+        values.append(str(degree))
+
+    for cell in range(PROFILE_CELLS):
+        values.append(_format_value(profile[2 * cell + 1]))
+        values.append('-' if presence is None else _format_value(presence[cell]))
+    return values
 
 
 def as_stored_profile(profile):
-    """The stored flat form, accepting a profile written by an older version.
-
-    Position_Data is a persisted column, so packed Mappings rows outlive the code
-    that wrote them. Until the profile became a flat list it was the object tree,
-    and rows already in a database still decode into one. to_list() is exactly what
-    the stored form is defined to be, so converting here keeps those rows readable
-    for one isinstance per row.
-    """
+    """The stored flat form."""
     if isinstance(profile, Interaction_profile):
         return profile.to_list()
     return profile
@@ -688,9 +708,7 @@ def as_stored_profile(profile):
 
 @njit(cache=True)
 def profile_degree_at(profile_row: np.ndarray, degree_index: int) -> float:
-    # Mirrors the object path exactly: set_data_from_list truncates the degree with
-    # int() when decoding, and getDegree maps a missing (NaN) slot to 0. The raw
-    # encoded value is therefore NOT the degree - it has to be truncated here too.
+    # A missing (NaN) degree counts as 0, a stored one is truncated, as on the way in.
     value = profile_row[degree_index]
     if np.isnan(value):
         return 0.0
@@ -703,9 +721,8 @@ def profile_score_at(profile_row: np.ndarray, degree_index: int) -> float:
 
 
 def profile_matrix_from_profiles(profiles) -> tuple[np.ndarray, np.ndarray]:
-    # Materialises a sequence of Interaction_profile|None into the flat form that
-    # njit kernels can consume: an (n, 132) matrix plus a validity mask marking
-    # which rows came from a real profile.
+    # A sequence of encoded profile rows (or None) as an (n, PROFILE_ENCODED_LENGTH) matrix plus a
+    # validity mask marking the rows that came from a real profile.
     n_profiles = len(profiles)
     matrix = np.full((n_profiles, PROFILE_ENCODED_LENGTH), np.nan, dtype=np.float64)
     valid = np.zeros(n_profiles, dtype=bool)
@@ -713,21 +730,19 @@ def profile_matrix_from_profiles(profiles) -> tuple[np.ndarray, np.ndarray]:
     for row_index, profile in enumerate(profiles):
         if profile is None:
             continue
-        matrix[row_index] = profile.to_list()
+        matrix[row_index] = profile if isinstance(profile, np.ndarray) else profile.to_list()
         valid[row_index] = True
 
     return matrix, valid
 
 
-# getTotalInterfaceInteractionScore sums getCombiScore over both chain types and the
-# eight non-intrachain interaction types, and getCombiScore is itself a nansum over
-# cnt/hbond/ovl. That flattens to a plain nansum over these 48 score positions.
+# The total interface interaction score of a residue: its contact area to everything that is not
+# its own chain, both sides.
 _INTERFACE_SCORE_INDICES: np.ndarray = np.array(
     sorted(
-        profile_score_index(chain_type, bond_type, interaction_type)
-        for chain_type in chain_types
-        for bond_type in bond_types
-        for interaction_type in non_intra_interaction_types
+        profile_score_index(side, CONTACT_FAMILY, partner)
+        for side in PROFILE_SIDES
+        for partner in NON_INTRA_PARTNERS
     ),
     dtype=np.int64,
 )
@@ -753,44 +768,47 @@ def _total_interface_scores(profile_matrix: np.ndarray, valid: np.ndarray, score
 
 
 def total_interface_scores_from_matrix(profile_matrix: np.ndarray, valid: np.ndarray) -> np.ndarray:
-    # Batch equivalent of Interaction_profile.getTotalInterfaceInteractionScore over a
-    # whole chain. Summation order is fixed here, whereas the object path iterates the
-    # chain_types / non_intra_interaction_types *sets*, so its order - and therefore its
-    # last-bit rounding - already varies between processes.
     return _total_interface_scores(profile_matrix, valid, _INTERFACE_SCORE_INDICES)
 
 
-# computeClass only ever reads the 'cnt' and 'hbond' scores of the eight
-# interaction types below - 32 of the 132 encoded values, with the whole 'ovl'
-# branch deliberately ignored. Decoding an encoded profile into the full
-# 15-object tree just to serve those 32 lookups is the dominant cost of the
-# aggregation hot loop, so the layout below lets the class be computed straight
-# off the encoded array instead.
-_CLASS_B_TYPES: list[str] = ['cnt', 'hbond']
-_CLASS_I_TYPES: list[str] = ['ligand', 'ion', 'metal', 'Protein', 'DNA', 'RNA', 'Peptide', 'Homomer']
+# --- the RIN class ---------------------------------------------------------------
+#
+# The simple class of a residue is the partner type it has the largest contact area with, main
+# and side chain together; a residue without any contact to another chain or a small molecule
+# falls back to its location (Surface / Buried / Core, from the side chain RSA). The full class
+# names, per partner type in contact, the side with the larger area and the specific interaction
+# families (H-bonds, ionic, pi stacking, ...) of that partner type.
+_CLASS_I_TYPES: list[str] = list(NON_INTRA_PARTNERS)
 
 
 def _build_class_score_layout() -> list[tuple[str, tuple[tuple[int, str, str], ...]]]:
     layout: list[tuple[str, tuple[tuple[int, str, str], ...]]] = []
     for interaction_type in _CLASS_I_TYPES:
-        entries: list[tuple[int, str, str]] = []
-        for chain_type in sorted(chain_types):
-            for bond_type in _CLASS_B_TYPES:
-                entries.append((profile_score_index(chain_type, bond_type, interaction_type), chain_type, bond_type))
-        layout.append((interaction_type, tuple(entries)))
+        entries = tuple(
+            (profile_score_index(side, CONTACT_FAMILY, interaction_type), side, CONTACT_FAMILY)
+            for side in PROFILE_SIDES)
+        layout.append((interaction_type, entries))
     return layout
 
 
 _CLASS_SCORE_LAYOUT: list[tuple[str, tuple[tuple[int, str, str], ...]]] = _build_class_score_layout()
 
+# The specific families (everything but contact) per partner type, as degree indices of both
+# sides, for the class names.
+_CLASS_FAMILY_DEGREE_INDICES: dict[str, list[tuple[str, tuple[int, ...]]]] = {
+    interaction_type: [
+        (family, tuple(profile_degree_index(side, family, interaction_type) for side in PROFILE_SIDES))
+        for family in PROFILE_FAMILIES if family != CONTACT_FAMILY
+    ]
+    for interaction_type in _CLASS_I_TYPES
+}
+
 
 # --- simple class as an integer code -----------------------------------------
 #
-# The aggregation hot loop needs only the *simple* class of each mapping, and
-# only to compare it against the position's aggregated simple class. Building
-# the class strings per mapping meant several billion string constructions per
-# chunk, so the loop now works with codes and the strings are materialised once
-# per position. Codes >= 0 index _CLASS_I_TYPES; negative codes carry the
+# The aggregation hot loop needs only the *simple* class of each mapping, and only to compare it
+# against the position's aggregated simple class, so it works with codes and the strings are
+# materialised once per position. Codes >= 0 index _CLASS_I_TYPES; negative codes carry the
 # location that 'No interaction' falls back to.
 SIMPLE_CLASS_NO_LOCATION: int = -1
 SIMPLE_CLASS_CORE: int = -2
@@ -804,9 +822,8 @@ LOCATION_CODES: dict[str | None, int] = {
     'Surface': SIMPLE_CLASS_SURFACE,
 }
 
-# Maps whatever computeClass()/classify() produced as a simple class string back
-# onto the same code space, so the aggregated value can be compared with the
-# per-mapping codes.
+# Maps whatever compute_class_from_encoded()/classify() produced as a simple class string back
+# onto the same code space, so the aggregated value can be compared with the per-mapping codes.
 SIMPLE_CLASS_CODE_OF_STRING: dict[str | None, int] = dict(LOCATION_CODES)
 for _type_index, _interaction_type in enumerate(_CLASS_I_TYPES):
     SIMPLE_CLASS_CODE_OF_STRING[f'{_interaction_type} interaction'] = _type_index
@@ -819,9 +836,7 @@ SIMPLE_CLASS_STRING_OF_CODE: dict[int, str | None] = {
 
 @njit(cache=True)
 def locate_code(rsa: float, surface_threshold: float, buried_threshold: float) -> int:
-    # locate() in code space. An encoded RSA is never None, and NaN fails both
-    # comparisons and so lands on Core - exactly as the original chain of
-    # comparisons did.
+    # An encoded RSA is never None, and NaN fails both comparisons and so lands on Core.
     if rsa > surface_threshold:
         return SIMPLE_CLASS_SURFACE
     if rsa > buried_threshold:
@@ -830,8 +845,8 @@ def locate_code(rsa: float, surface_threshold: float, buried_threshold: float) -
 
 
 def _build_class_score_index_matrix() -> np.ndarray:
-    # (n_interaction_types x max_entries) of flat profile indices, -1 padded, so
-    # the kernel below can walk the layout without python objects.
+    # (n_interaction_types x max_entries) of flat profile indices, -1 padded, so the kernel below
+    # can walk the layout without python objects.
     widths = [len(entries) for _, entries in _CLASS_SCORE_LAYOUT]
     matrix = np.full((len(_CLASS_SCORE_LAYOUT), max(widths)), -1, dtype=np.int64)
     for type_index, (_, entries) in enumerate(_CLASS_SCORE_LAYOUT):
@@ -845,25 +860,24 @@ _CLASS_SCORE_INDICES: np.ndarray = _build_class_score_index_matrix()
 
 @njit(cache=True)
 def _simple_class_code(profile: np.ndarray, score_indices: np.ndarray, location_code: int) -> int:
-    # Mirrors compute_class_from_encoded()'s choice of simple class exactly:
-    # per interaction type the strongest score above 0 wins, and across types
-    # the first type reaching the highest score wins (strict >, so ties keep the
-    # earlier type). No interaction at all falls back to the location.
+    # Per interaction type the contact area of its entries (main and side chain) summed; the type
+    # with the largest area above 0 wins, and of equal ones the earlier type (strict >). No
+    # contact at all falls back to the location.
     best_type: int = -1
     best_score: float = 0.0
 
     n_types, n_entries = score_indices.shape
     for type_index in range(n_types):
-        type_max: float = 0.0
+        type_total: float = 0.0
         for entry_index in range(n_entries):
             flat_index = score_indices[type_index, entry_index]
             if flat_index < 0:
                 break
             score = profile[flat_index]
-            # NaN fails both comparisons, matching the score != score guard.
-            type_max = max(type_max, score)
-        if type_max > best_score:
-            best_score = type_max
+            if not np.isnan(score):
+                type_total += score
+        if type_total > best_score:
+            best_score = type_total
             best_type = type_index
 
     if best_type < 0:
@@ -879,9 +893,9 @@ def simple_class_code_from_encoded(encoded_profile: np.ndarray, location_code: i
 def _simple_class_codes_for_columns(
         profiles: np.ndarray, score_indices: np.ndarray, sc_rsa: np.ndarray,
         surface_threshold: float, buried_threshold: float, out: np.ndarray) -> np.ndarray:
-    # The same two calls the aggregation kernel makes per mapping, over a whole
-    # chain at once. Both are called rather than reimplemented, so a code stored
-    # by this path cannot drift from the one recomputed by that one.
+    # The same two calls the aggregation kernel makes per mapping, over a whole chain at once.
+    # Both are called rather than reimplemented, so a code stored by this path cannot drift from
+    # the one recomputed by that one.
     for row in range(profiles.shape[0]):
         out[row] = _simple_class_code(
             profiles[row], score_indices,
@@ -894,9 +908,7 @@ def simple_class_codes_from_columns(
         surface_threshold: float, buried_threshold: float) -> np.ndarray[np.int8]:
     """One simple class code per row, from the profile block and the side chain RSA column.
 
-    The codes span -4..7 (see SIMPLE_CLASS_CODE_OF_STRING), so int8 holds them with
-    room to spare - the point of storing them at all is that they are small next to
-    the 195 float32 encoded row they are derived from.
+    The codes span -4..8 (see SIMPLE_CLASS_CODE_OF_STRING), so int8 holds them with room to spare.
     """
     out: np.ndarray[np.int8] = np.empty(profiles.shape[0], dtype=np.int8)
     if profiles.shape[0] == 0:
@@ -905,13 +917,18 @@ def simple_class_codes_from_columns(
         profiles, _CLASS_SCORE_INDICES, sc_rsa, surface_threshold, buried_threshold, out)
 
 
-# Public handles for callers that run the classification inside a kernel of their
-# own. The aggregation loop does exactly that: calling locate_code and
-# _simple_class_code from python cost it two dispatches per mapping, billions of
-# times per run, so it inlines both into its own njit function and needs the score
-# index matrix as an argument.
+# Public handles for callers that run the classification inside a kernel of their own (the
+# aggregation loop inlines both into its own njit function and needs the score index matrix as an
+# argument).
 CLASS_SCORE_INDICES: np.ndarray = _CLASS_SCORE_INDICES
 simple_class_code_kernel = _simple_class_code
+
+
+def _value(values, index: int) -> float:
+    value = values[index]
+    if value is None or value != value:  # NaN
+        return 0.0
+    return float(value)
 
 
 def compute_class_from_encoded(encoded_profile) -> tuple[str | None, str | None]:
@@ -925,36 +942,34 @@ def compute_class_from_encoded(encoded_profile) -> tuple[str | None, str | None]
 
     interactions = []
     for interaction_type, entries in _CLASS_SCORE_LAYOUT:
-        max_score = 0.
-        max_score_interaction = None
-        for index, chain_type, bond_type in entries:
-            score = values[index]
-            if score is None or score != score:  # NaN
-                continue
-            if score > max_score:
-                max_score_interaction = (chain_type, bond_type)
-                max_score = score
-        if max_score_interaction is not None:
-            interactions.append((max_score, max_score_interaction[0], max_score_interaction[1], interaction_type))
+        areas = [(_value(values, index), side) for index, side, _ in entries]
+        total = sum(area for area, _ in areas)
+        if total <= 0.0:
+            continue
+        # The side with the larger area, main chain on a tie.
+        side = max(areas, key=lambda entry: entry[0])[1]
+        families = [family for family, degree_indices in _CLASS_FAMILY_DEGREE_INDICES[interaction_type]
+                    if any(_value(values, index) > 0 for index in degree_indices)]
+        label = f'{side} {interaction_type}'
+        if families:
+            label = f'{label} ({", ".join(families)})'
+        interactions.append((total, label, interaction_type))
 
-    s = len(interactions)
-    if s == 0:
+    if len(interactions) == 0:
         return 'No interaction', 'No interaction'
 
-    if s == 1:
-        score, chain_type, bond_type, interaction_type = interactions[0]
-        return f'{chain_type} {bond_type} {interaction_type}', f'{interaction_type} interaction'
+    if len(interactions) == 1:
+        _, label, interaction_type = interactions[0]
+        return label, f'{interaction_type} interaction'
 
-    i_str_parts = []
     max_score = 0.
     simple_class = None
-    for score, chain_type, bond_type, interaction_type in interactions:
-        i_str_parts.append(f'{chain_type} {bond_type} {interaction_type}')
-        if score > max_score:
-            max_score = score
+    for total, _, interaction_type in interactions:
+        if total > max_score:
+            max_score = total
             simple_class = f'{interaction_type} interaction'
 
-    return 'Multi interaction: {}'.format(' and '.join(i_str_parts)), simple_class
+    return 'Multi interaction: {}'.format(' and '.join(label for _, label, _ in interactions)), simple_class
 
 
 def classify_encoded(encoded_profile, location) -> tuple[str | None, str | None]:
@@ -975,15 +990,11 @@ def classify_encoded(encoded_profile, location) -> tuple[str | None, str | None]
 
 
 class Centrality_scores(Slotted_obj):
-    __slots__ = ['AbsoluteCentrality', 'LengthNormalizedCentrality', 'MinMaxNormalizedCentrality', 'AbsoluteCentralityWithNegative',
-                 'LengthNormalizedCentralityWithNegative', 'MinMaxNormalizedCentralityWithNegative', 'AbsoluteComplexCentrality',
-                 'LengthNormalizedComplexCentrality', 'MinMaxNormalizedComplexCentrality', 'AbsoluteComplexCentralityWithNegative',
-                 'LengthNormalizedComplexCentralityWithNegative', 'MinMaxNormalizedComplexCentralityWithNegative']
-    
-    feature_names = ['AbsoluteCentrality', 'LengthNormalizedCentrality', 'MinMaxNormalizedCentrality', 'AbsoluteCentralityWithNegative',
-                 'LengthNormalizedCentralityWithNegative', 'MinMaxNormalizedCentralityWithNegative', 'AbsoluteComplexCentrality',
-                 'LengthNormalizedComplexCentrality', 'MinMaxNormalizedComplexCentrality', 'AbsoluteComplexCentralityWithNegative',
-                 'LengthNormalizedComplexCentralityWithNegative', 'MinMaxNormalizedComplexCentralityWithNegative']
+    # The betweenness centralities of the RIN documents (rin_engine.metrics), per chain and over
+    # the whole complex, on the contact graph.
+    __slots__ = list(rin_metrics.CENTRALITY_NAMES)
+
+    feature_names = list(rin_metrics.CENTRALITY_NAMES)
 
     def __init__(self):
         pass
@@ -997,21 +1008,315 @@ class Centrality_scores(Slotted_obj):
                 d = float('nan')
             data_list.append(d)
         return data_list
-    
+
     def set_data_from_list(self, value_list):
         for index, slot in enumerate(self.__slots__):
             self.__setattr__(slot, value_list[index])
 
+
 class Inflow_values(Centrality_scores):
-    __slots__ = [
-        'InflowValue', 'OutflowValue',
-        'WeightedInflowValue', 'WeightedOutflowValue',
-        'InflowValueFirstPass', 'OutflowValueFirstPass',
-        'WeightedInflowValueFirstPass', 'WeightedOutflowValueFirstPass'
-        ]
-    
-    feature_names = [x for x in __slots__]
-    
+    # The in/out flow values of the RIN documents (rin_engine.metrics, inflow_outflow_centrality).
+    __slots__ = list(rin_metrics.FLOW_NAMES)
+
+    feature_names = list(rin_metrics.FLOW_NAMES)
+
+
+# --- profiles, metrics and interfaces from a RIN document -------------------------
+#
+# A RIN document (rin_engine.storage) has nodes for the residues near the kept chain instances of
+# a structure and edges where at least one end is kept, so it is complete for the kept chains only.
+# Nodes are joined to the parsed structure (structural_analysis.parse_structure) by their
+# label_asym_id - the document's author chain ids are cut to four characters - and their residue
+# id. Symmetry copies get the rows of the kept chain they copy: a copy of a residue has the same
+# surroundings.
+
+# Partner category codes: indices into PROFILE_PARTNERS, or one of these.
+_SKIP = -1
+_PROTEIN_PARTNER = -2   # decided per edge: own chain, Homomer, Peptide or Protein
+
+_NEIGHBOR = _PARTNER_INDEX['neighbor']
+_SHORT = _PARTNER_INDEX['short']
+_LONG = _PARTNER_INDEX['long']
+_HOMOMER = _PARTNER_INDEX['Homomer']
+
+
+@dataclass
+class RinFeatures:
+    # chain -> ((n residues, PROFILE_ENCODED_LENGTH) float64, valid rows)
+    profiles: dict
+    # chain -> ((n residues, len(CENTRALITY_NAMES)), valid rows)
+    centralities: dict
+    # chain -> ((n residues, len(FLOW_NAMES)), valid rows)
+    flows: dict
+    # kept Protein chain -> [(interacting chain, sorted (contig << 32 | contig_b) int64 keys, float32 contact areas)]
+    interfaces: dict
+
+
+def _node_columns(document: dict, parsed) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """(chain number, row, label code, entity code) per node; -1 where the parse has no such
+    chain or residue."""
+    from structman.lib.structural_analysis import residue_id
+
+    nodes = document['nodes']
+    labels = nodes['label_asym_id']
+    res_ids = nodes['res_id']
+    ins_codes = nodes['ins_code']
+    n_nodes = len(res_ids)
+
+    node_chain = np.full(n_nodes, -1, dtype=np.int64)
+    node_row = np.full(n_nodes, -1, dtype=np.int64)
+    for node in range(n_nodes):
+        chain_number = parsed.label_chain_number.get(str(labels[node]), -1)
+        if chain_number < 0:
+            continue
+        node_chain[node] = chain_number
+        rows = parsed.residue_rows[chain_number]
+        if rows:
+            node_row[node] = rows.get(residue_id(int(res_ids[node]), str(ins_codes[node])), -1)
+
+    _, label_code = np.unique(np.asarray(labels).astype(str), return_inverse=True)
+    _, entity_code = np.unique(np.asarray(nodes['entity_id']).astype(str), return_inverse=True)
+    return node_chain, node_row, label_code.reshape(-1), entity_code.reshape(-1)
+
+
+def _static_partner_categories(document: dict, parsed, node_chain: np.ndarray) -> np.ndarray:
+    """The partner category of every node that does not depend on the residue it is the partner of."""
+    from structman.base_utils import ligand_consts, residue_consts
+    from structman.lib import structural_analysis
+
+    nodes = document['nodes']
+    kinds = nodes['kind']
+    names = np.asarray(nodes['res_name']).astype(str)
+    sugar_names = parsed.header.sugar_names if parsed.header is not None else set()
+    categories = np.full(len(kinds), _SKIP, dtype=np.int64)
+
+    for node in range(len(kinds)):
+        kind = int(kinds[node])
+        name = names[node]
+        if kind == rin_constants.KIND_METAL:
+            categories[node] = _PARTNER_INDEX['metal']
+        elif kind == rin_constants.KIND_ION:
+            categories[node] = _PARTNER_INDEX['ion']
+        elif kind == rin_constants.KIND_SUGAR or name in sugar_names:
+            categories[node] = _PARTNER_INDEX['Sugar']
+        elif kind == rin_constants.KIND_PROTEIN:
+            categories[node] = _PROTEIN_PARTNER
+        elif kind == rin_constants.KIND_NUCLEOTIDE:
+            chain_number = node_chain[node]
+            chain_type = parsed.chain_type[chain_number] if chain_number >= 0 else -1
+            if chain_type == structural_analysis.CHAIN_DNA or (chain_type != structural_analysis.CHAIN_RNA and name.startswith('D')):
+                categories[node] = _PARTNER_INDEX['DNA']
+            else:
+                categories[node] = _PARTNER_INDEX['RNA']
+        elif name in ligand_consts.BORING_LIGANDS and name not in residue_consts.THREE_TO_ONE:
+            # Crystallisation additives and the like, as the RINerator profiles left them out.
+            categories[node] = _SKIP
+        else:
+            categories[node] = _PARTNER_INDEX['ligand']
+    return categories
+
+
+def _rows_of_chains(parsed, per_target: np.ndarray, target_chain: np.ndarray, target_row: np.ndarray,
+                    width: int) -> dict:
+    """{chain: (n residues x width matrix, valid)} from per-target-node values, for the kept chains
+    with target nodes and, through their originals, for the symmetry copies."""
+    out = {}
+    for chain_number in parsed.chain_numbers.tolist():
+        if not parsed.kept[chain_number] or not parsed.residue_ids[chain_number]:
+            continue
+        of_chain = np.flatnonzero(target_chain == chain_number)
+        if len(of_chain) == 0:
+            continue
+        n_residues = len(parsed.residue_ids[chain_number])
+        matrix = np.full((n_residues, width), np.nan, dtype=np.float64)
+        valid = np.zeros(n_residues, dtype=bool)
+        matrix[target_row[of_chain]] = per_target[of_chain]
+        valid[target_row[of_chain]] = True
+        out[parsed.chain_id(chain_number)] = (matrix, valid)
+
+    for chain_number in parsed.chain_numbers.tolist():
+        original = parsed.original_chain[chain_number]
+        if parsed.kept[chain_number] or original is None or original not in out:
+            continue
+        original_number = parsed.chain_number(original)
+        original_rows = parsed.residue_rows[original_number]
+        original_matrix, original_valid = out[original]
+        rids = parsed.residue_ids[chain_number]
+        matrix = np.full((len(rids), width), np.nan, dtype=np.float64)
+        valid = np.zeros(len(rids), dtype=bool)
+        for row, rid in enumerate(rids):
+            original_row = original_rows.get(rid)
+            if original_row is not None:
+                matrix[row] = original_matrix[original_row]
+                valid[row] = original_valid[original_row]
+        out[parsed.chain_id(chain_number)] = (matrix, valid)
+    return out
+
+
+def profiles_from_document(document: dict, parsed, node_columns: tuple | None = None) -> RinFeatures:
+    """Interaction profiles, centralities, flow values and interfaces of a parsed structure.
+
+    node_columns is _node_columns(document, parsed), passed in when the caller needs it too.
+    """
+    from structman.lib import structural_analysis
+
+    nodes = document['nodes']
+    edges = document['edges']
+    if node_columns is None:
+        node_columns = _node_columns(document, parsed)
+    node_chain, node_row, label_code, entity_code = node_columns
+    n_nodes = len(node_chain)
+
+    kinds = np.asarray(nodes['kind'], dtype=np.int64)
+    in_chain = node_chain >= 0
+    chain_type_of_node = np.where(in_chain, parsed.chain_type[np.maximum(node_chain, 0)], -1)
+    kept_chain_of_node = np.where(in_chain, parsed.kept[np.maximum(node_chain, 0)], False)
+    # Residues the profiles are about: protein residues of kept chains that the parse knows.
+    target = (kinds == rin_constants.KIND_PROTEIN) & kept_chain_of_node & (node_row >= 0)
+    static_category = _static_partner_categories(document, parsed, node_chain)
+
+    # Every edge in both directions: (target, partner, the target's atom class, family, score).
+    a = np.asarray(edges['a'], dtype=np.int64)
+    b = np.asarray(edges['b'], dtype=np.int64)
+    family = np.asarray(edges['family'], dtype=np.int64)
+    score = np.asarray(edges['score'], dtype=np.float64)
+    t = np.concatenate([a, b])
+    p = np.concatenate([b, a])
+    own_class = np.concatenate([np.asarray(edges['class_a'], dtype=np.int64), np.asarray(edges['class_b'], dtype=np.int64)])
+    family = np.concatenate([family, family])
+    score = np.concatenate([score, score])
+
+    keep = target[t]
+    t, p, own_class, family, score = t[keep], p[keep], own_class[keep], family[keep], score[keep]
+
+    category = static_category[p].copy()
+    protein = category == _PROTEIN_PARTNER
+    same_instance = label_code[t] == label_code[p]
+    intra = protein & same_instance
+    distance = np.abs(node_row[t] - node_row[p])
+    category[intra] = np.where(distance[intra] < 2, _NEIGHBOR, np.where(distance[intra] < 6, _SHORT, _LONG))
+    category[intra & (node_row[p] < 0)] = _SKIP
+    inter = protein & ~same_instance
+    homomer = inter & (entity_code[t] == entity_code[p])
+    category[homomer] = _HOMOMER
+    other = inter & ~homomer
+    category[other] = np.where(chain_type_of_node[p[other]] == structural_analysis.CHAIN_PEPTIDE,
+                               _PARTNER_INDEX['Peptide'], _PARTNER_INDEX['Protein'])
+
+    keep = category >= 0
+    t, p, own_class, family, score, category = t[keep], p[keep], own_class[keep], family[keep], score[keep], category[keep]
+    # Main chain atoms are main chain; everything else of a protein residue counts as side chain.
+    side = np.where(own_class == rin_constants.MAIN_CHAIN, 0, 1)
+    cell = (side * _N_FAMILIES + family) * _N_PARTNERS + category
+
+    # Rows for the target nodes only: in a large RIN most nodes are context.
+    target_nodes = np.flatnonzero(target)
+    local = np.full(n_nodes, -1, dtype=np.int64)
+    local[target_nodes] = np.arange(len(target_nodes))
+    target_chain = node_chain[target_nodes]
+    target_row = node_row[target_nodes]
+
+    degrees = np.zeros((len(target_nodes), PROFILE_CELLS), dtype=np.float64)
+    scores = np.zeros((len(target_nodes), PROFILE_CELLS), dtype=np.float64)
+    np.add.at(degrees, (local[t], cell), 1.0)
+    np.add.at(scores, (local[t], cell), score)
+    present = degrees > 0
+    encoded = np.empty((len(target_nodes), PROFILE_ENCODED_LENGTH), dtype=np.float64)
+    encoded[:, 0::2] = np.where(present, degrees, np.nan)
+    encoded[:, 1::2] = np.where(present, scores, np.nan)
+    del degrees, scores, present
+
+    profiles = _rows_of_chains(parsed, encoded, target_chain, target_row, PROFILE_ENCODED_LENGTH)
+    del encoded
+
+    # Metrics, by name: documents of other engine versions may order or lack some.
+    metric_names = list(document['metrics']['names'])
+    metric_values = np.asarray(document['metrics']['values'], dtype=np.float64)
+
+    def metric_columns(names):
+        values = np.full((n_nodes, len(names)), np.nan, dtype=np.float64)
+        for column, name in enumerate(names):
+            if name in metric_names and metric_values.ndim == 2 and metric_values.shape[0] == n_nodes:
+                values[:, column] = metric_values[:, metric_names.index(name)]
+        return values
+
+    centralities = _rows_of_chains(parsed, metric_columns(Centrality_scores.feature_names)[target_nodes],
+                                   target_chain, target_row, len(Centrality_scores.feature_names))
+    flows = _rows_of_chains(parsed, metric_columns(Inflow_values.feature_names)[target_nodes],
+                            target_chain, target_row, len(Inflow_values.feature_names))
+
+    interfaces = _interfaces(edges, parsed, node_chain, node_row, label_code, kinds, target)
+    return RinFeatures(profiles=profiles, centralities=centralities, flows=flows, interfaces=interfaces)
+
+
+def _interfaces(edges, parsed, node_chain, node_row, label_code, kinds, target) -> dict:
+    """Residue pairs of a kept Protein chain with every other Protein chain instance, scored by
+    their contact area. The partner's residues are numbered in the kept chain a copy copies: its
+    alignment is the one that maps them (mmcifParser.make_partner_chain)."""
+    from structman.lib import mmcifParser, structural_analysis
+
+    contact = np.asarray(edges['family'], dtype=np.int64) == rin_constants.CONTACT
+    a = np.asarray(edges['a'], dtype=np.int64)[contact]
+    b = np.asarray(edges['b'], dtype=np.int64)[contact]
+    area = np.asarray(edges['score'], dtype=np.float64)[contact]
+    t = np.concatenate([a, b])
+    p = np.concatenate([b, a])
+    area = np.concatenate([area, area])
+
+    def protein_chain(nodes):
+        chains = node_chain[nodes]
+        return (chains >= 0) & (parsed.chain_type[np.maximum(chains, 0)] == structural_analysis.CHAIN_PROTEIN)
+
+    keep = target[t] & (kinds[p] == rin_constants.KIND_PROTEIN) & (label_code[t] != label_code[p]) & protein_chain(t) & protein_chain(p)
+    t, p, area = t[keep], p[keep], area[keep]
+    if len(t) == 0:
+        return {}
+
+    # The partner's contig in the numbering of the kept chain behind it.
+    partner_contig = np.full(len(p), -1, dtype=np.int64)
+    original_rows_cache: dict[int, dict] = {}
+    rid_cache: dict[int, list] = {}
+    for index, (partner_node, chain_number) in enumerate(zip(p.tolist(), node_chain[p].tolist())):
+        row = int(node_row[partner_node])
+        if row < 0:
+            continue
+        if parsed.kept[chain_number]:
+            partner_contig[index] = row + 1
+            continue
+        original = parsed.original_chain[chain_number]
+        if original is None:
+            continue
+        original_number = parsed.chain_number(original)
+        if original_number not in original_rows_cache:
+            original_rows_cache[original_number] = parsed.residue_rows[original_number]
+        if chain_number not in rid_cache:
+            rid_cache[chain_number] = parsed.residue_ids[chain_number]
+        original_row = original_rows_cache[original_number].get(rid_cache[chain_number][row])
+        if original_row is not None:
+            partner_contig[index] = original_row + 1
+
+    keep = partner_contig >= 0
+    t, p, area, partner_contig = t[keep], p[keep], area[keep], partner_contig[keep]
+
+    interfaces: dict[str, list] = {}
+    target_chain = node_chain[t]
+    partner_chain = node_chain[p]
+    keys = ((node_row[t] + 1).astype(np.int64) << 32) | partner_contig.astype(np.int64)
+    for chain_number in np.unique(target_chain).tolist():
+        of_chain = target_chain == chain_number
+        chain_entries = []
+        for partner_number in np.unique(partner_chain[of_chain]).tolist():
+            pair = of_chain & (partner_chain == partner_number)
+            unique_keys, inverse = np.unique(keys[pair], return_inverse=True)
+            summed = np.bincount(inverse.reshape(-1), weights=area[pair]).astype(np.float32)
+            # A symmetry copy is named with the kept chain behind it, whose alignment maps it.
+            partner = mmcifParser.make_partner_chain(
+                parsed.chain_id(partner_number),
+                None if parsed.kept[partner_number] else parsed.original_chain[partner_number])
+            chain_entries.append((partner, unique_keys, summed))
+        interfaces[parsed.chain_id(chain_number)] = chain_entries
+    return interfaces
+
 
 # called by database
 # called by sdsc
@@ -1105,6 +1410,9 @@ def parse_rinerator_interaction_score_file(
 
     contig_index = _contig_index(res_contig_map)
     profile_lengths = {chain: len(index) for chain, index in contig_index.items()}
+    # Imported here and not at the top: importing structman.lib.sdsc runs its __init__, whose
+    # residue module imports this one - a cycle whenever rin is imported first.
+    from structman.lib.sdsc.consts import residues, ligands
     boring_ligands = ligands.BORING_LIGANDS
     three_to_one = residues.THREE_TO_ONE
 
