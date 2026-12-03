@@ -56,7 +56,7 @@ The same tag marks the matching state in the three repositories:
 | Repository | Tag | Content |
 |---|---|---|
 | [StructMAn](https://github.com/kalininalab/StructMAn) | `legacy-oct12-v1` | StructMAn 3.0.0 (this repository) |
-| [structguy](https://github.com/kalininalab/structguy) | `legacy-oct12-v1` | StructGuy 1.0.2, Oct 12 code state with compatibility fixes |
+| [structguy](https://github.com/kalininalab/structguy) | `legacy-oct12-v1` | StructGuy 1.1.0, Oct 12 code state with compatibility fixes and structural-alignment MSA features |
 | [StructGuy_evaluation](https://github.com/kalininalab/StructGuy_evaluation) | `legacy-oct12-v1` | Configurations, scripts and results of the legacy benchmarks |
 
 To install this state, check out the tag before running the installer:

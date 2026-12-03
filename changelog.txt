@@ -1,4 +1,4 @@
-Release legacy-oct12-v1 (Version 3.0.0, joined release with StructGuy 1.0.2 and StructGuy_evaluation)
+Release legacy-oct12-v1 (Version 3.0.0, joined release with StructGuy 1.1.0 and StructGuy_evaluation)
     - The StructMAn release the legacy StructGuy (Oct 12 2026 code state, tag legacy-oct12-v1 of the structguy repository)
       was trained, applied and benchmarked with. The StructGuy_evaluation repository has the same tag.
     - The StructMAn feature tables of the legacy benchmarks were computed with development states close to this release:
